@@ -8,10 +8,14 @@ This integration can either:
 """
 
 import logging
+import threading
 from typing import Optional, Set
 
-from ..client import ErrorTracker, get_client
+from ..client import ErrorTracker, resolve_client
 from ..models import Level
+
+# Per-thread flag set while a record is being captured (reentrancy guard).
+_emitting = threading.local()
 
 
 class LoggingIntegration:
@@ -54,7 +58,7 @@ class LoggingIntegration:
             # Already setup, remove old handler first
             logging.root.removeHandler(self._handler)
 
-        self.client = client or self.client or get_client() or ErrorTracker()
+        self.client = resolve_client(client or self.client)
         self._handler = LoggingHandler(
             client=self.client,
             level=self.level,
@@ -114,6 +118,20 @@ class LoggingHandler(logging.Handler):
         Args:
             record: Log record to emit
         """
+        # Never capture the SDK's own log records (e.g. "failed to send event"),
+        # and never re-enter while already capturing: either would feed events
+        # back into the SDK in a loop.
+        if record.name == "xrayradar" or record.name.startswith("xrayradar."):
+            return
+        if getattr(_emitting, "active", False):
+            return
+        _emitting.active = True
+        try:
+            self._emit(record)
+        finally:
+            _emitting.active = False
+
+    def _emit(self, record: logging.LogRecord) -> None:
         try:
             # Skip if logger is excluded
             if record.name in self.exclude_loggers:

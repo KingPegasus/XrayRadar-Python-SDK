@@ -7,7 +7,7 @@ from typing import Optional
 
 from pydantic import BaseModel
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException
 import uvicorn
 from xrayradar import ErrorTracker, Level
 from xrayradar.integrations import FastAPIIntegration
@@ -250,15 +250,11 @@ async def manual_error():
         }
 
 
-@app.exception_handler(Exception)
-async def global_exception_handler(request: Request, exc: Exception):
-    """Global exception handler"""
-    # This is handled by the FastAPI integration, but we can add additional context
-    tracker.set_extra("handled_by", "global_exception_handler")
-    tracker.set_tag("exception_type", type(exc).__name__)
-
-    # Re-raise to let the integration handle it
-    raise exc
+# Unhandled exceptions are captured by the integration's middleware and then
+# re-raised, so FastAPI still returns its normal 500 response. Your own exception
+# handlers keep working; HTTPException responses (4xx) are not reported.
+# To add context to an event, call tracker.set_tag()/set_extra() inside the
+# endpoint (they apply to the current request only).
 
 if __name__ == "__main__":
     print("FastAPI xrayradar Example")

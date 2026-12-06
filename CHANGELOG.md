@@ -5,6 +5,48 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.0] - 2026-12-07
+
+### Fixed
+- **Sending no longer blocks the caller.** With a DSN, events now go through a new `BackgroundTransport`: a daemon worker thread with a bounded queue (`queue_size`, default 100). When the queue is full, events are dropped and counted (`dropped_events`). `flush(timeout)` waits for the queue to drain and returns `False` on timeout. `close(timeout=2.0)` flushes before shutting down. The worker restarts after `fork()`, and sending falls back to inline if no thread can be started at interpreter shutdown.
+- **FastAPI integration no longer turns 4xx responses into 500s.** It no longer registers exception handlers, so app-defined handlers stay in place. It now adds a pure ASGI middleware (`XrayRadarMiddleware`; `ErrorTrackerMiddleware` remains as an alias) that captures unhandled exceptions and re-raises them. Reporting 5xx responses that had no exception is opt-in via `capture_server_errors=True`.
+- `capture_message` / `capture_exception` / `add_breadcrumb` accept string levels (`"warning"`); events were previously lost with `AttributeError`.
+- **No more context leaking between events or requests.** Each event gets its own copy of the context, so `capture_*(**extra)` and `before_send` changes no longer stick to the global context. Request data, user, tags, extra and breadcrumbs are kept in a per-request scope stored in a `contextvars.ContextVar`. The Flask, Django and FastAPI integrations open one scope per request, which isolates threads and asyncio tasks.
+- Fingerprints use the innermost *in-app* frame. In-app detection now recognises absolute `site-packages`/`dist-packages` paths and the standard library (it previously matched only relative prefixes).
+- **Security:** HTTP breadcrumbs no longer send full URLs and query strings when `send_default_pii` is False. Before this fix, the request context had its query removed, but the request breadcrumb on the same event still carried it, which could expose reset tokens, OAuth codes or emails. The FastAPI, Flask and Django integrations no longer record the query, and the client now also strips `url` queries and `query_string` from all breadcrumbs (and scrubs breadcrumb messages) before sending.
+- **Security:** client-IP headers set by proxies and CDNs (`X-Forwarded-For`, `X-Real-IP`, `Forwarded`, `CF-Connecting-IP`, `True-Client-IP` and similar) are now dropped when `send_default_pii` is False. Before this fix, end-user IPs reached the server through these headers even though `REMOTE_ADDR` was stripped.
+- **Security:** all integrations now share one credential-header filter (`xrayradar.scrubbing.filter_headers`). It adds Proxy-Authorization, X-Auth-Token and CSRF-token headers to the list. DRF and Graphene previously recorded headers unfiltered, so with `send_default_pii=True` they sent Authorization and Cookie values.
+- The logging integration ignores the SDK's own `xrayradar.*` log records and doesn't re-enter while capturing. Previously the transport's "queue full" and "failed to send" warnings could be captured as events, causing a recursion or an endless event loop. Those warnings are now logged only on the 1st, 10th, 100th, ... occurrence.
+- Without `send_default_pii`, the event fingerprint is scrubbed as well. `capture_message` uses the message as the fingerprint, so it could carry database values.
+- The scrubber now also handles expression-index keys such as `Key (lower(email::text))=(...)`.
+- `BackgroundTransport` copies each event before queueing it, so later changes by the caller can't alter or break the payload. `flush()` also flushes the wrapped transport. `close()` keeps within its timeout and doesn't close the HTTP session while the worker is still sending.
+- Integrations that aren't given a client now use the configured tracker (`xrayradar.resolve_client`). Previously they called `ErrorTracker()`, which reset the singleton with no DSN and disabled tracking.
+- The exit handler is registered once per process instead of on every `ErrorTracker(...)` call, so shutdown no longer waits once per registration.
+- Flask: errors that end an app context outside a request (CLI commands, `with app.app_context():` jobs) are reported again, while request errors are still reported only once. Per-request scope tokens are kept as a stack, so registering the integration twice no longer leaves a stale scope on the thread.
+- Django: the middleware now records the request context and the authenticated user on each request's scope.
+- `new_scope()` / `push_scope()` start with a copy of the surrounding scope; pass `isolated=True` for an empty one. `pop_scope()` tolerates a token that was already used.
+- `capture_*(tags={...})` skips `None` values.
+- FastAPI: `SERVER_NAME` is parsed correctly for IPv6 hosts, and the `root_path` prefix check no longer matches partial path segments.
+- The Django middleware no longer calls a blocking `flush(timeout=1.0)` on every captured exception.
+- Flask: an unhandled exception is reported once (by `got_request_exception`), not again on app-context teardown.
+
+### Added
+- `ErrorTracker.new_scope()`, `push_scope()`, `pop_scope()`, `get_scope()`.
+- `xrayradar.scrubbing.scrub_text`. Without `send_default_pii`, database values in the event message and exception value are replaced with `[Filtered]`: PostgreSQL `Key (...)=(...)` and `Failing row contains (...)`, and SQLAlchemy `[parameters: ...]`.
+- `capture_*(tags={...})` merges into the event's tags (previously stored under `extra["tags"]`). **Breaking** for `before_send` hooks that read `event.contexts.extra["tags"]`.
+- `FastAPIIntegration(app, client)` accepts the client as the second argument, as the README shows.
+
+### Changed
+- Default HTTP timeout lowered from 10 s to 5 s (`HttpTransport` and `Config` / `XRAYRADAR_TIMEOUT`).
+- Request bodies (`request.data`) are dropped unless `send_default_pii=True`.
+- Sampling uses `random.random()` instead of creating a `SystemRandom` per event.
+- README: documented all `ErrorTracker` parameters, including transport kwargs, `send_default_pii` and `queue_size`. Also documented background sending and flushing, the `sys.excepthook` replacement, how to disable the SDK, per-request scopes, the new FastAPI behaviour, and a `before_send` scrubbing example.
+- `fastapi` added to the `dev` extra so CI runs the real-FastAPI integration test.
+- Upgraded all locked dependencies in `uv.lock`.
+- Runtime and framework minimums are unchanged from 0.5.1 (`requests>=2.25.0`, `python-json-logger>=2.0.0`, Flask 2.0+, Django 3.0+, DRF 3.14+, FastAPI 0.68+, Graphene 3.0+), so upgrading the SDK never forces an upgrade of your stack. The test suite passes against these lowest versions.
+- Dev tooling in the `dev` extra (pytest, black, flake8, mypy, bandit, pip-audit) now requires current releases; it is only installed by contributors.
+- Build requires `setuptools>=77`. The license is now declared as an SPDX expression (`license = "MIT"`, `license-files`), replacing the deprecated table form and the license classifier.
+
 ## [0.5.1] - 2026-11-14
 
 ### Added
@@ -115,6 +157,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - PyPI publishing workflow via GitHub Actions with Trusted Publishing / OIDC-ready PyPI environment and automated version management
 
 
+[1.0.0]: https://github.com/KingPegasus/XrayRadar-Python-SDK/compare/v0.5.1...v1.0.0
 [0.5.1]: https://github.com/KingPegasus/XrayRadar-Python-SDK/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/KingPegasus/XrayRadar-Python-SDK/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/KingPegasus/XrayRadar-Python-SDK/compare/v0.4.0...v0.4.1

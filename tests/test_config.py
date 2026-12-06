@@ -24,7 +24,7 @@ def test_config_from_env_defaults(monkeypatch):
     assert isinstance(cfg.server_name, str) and cfg.server_name
     assert cfg.sample_rate == 1.0
     assert cfg.max_breadcrumbs == 100
-    assert cfg.timeout == 10.0
+    assert cfg.timeout == 5.0
     assert cfg.verify_ssl is True
     assert cfg.max_payload_size == 100 * 1024
 

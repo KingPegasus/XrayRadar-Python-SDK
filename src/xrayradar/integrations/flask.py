@@ -4,14 +4,16 @@ Flask integration for error tracking
 
 from typing import Optional
 
-from ..client import ErrorTracker
+from ..client import ErrorTracker, resolve_client
 from ..models import Request as RequestModel
+from ..scrubbing import filter_headers
 
 try:
-    from flask import Flask, request
+    from flask import Flask, g, request
     from flask.signals import got_request_exception, request_started
 except ImportError:  # pragma: no cover
     Flask = None  # pragma: no cover
+    g = None  # pragma: no cover
     request = None  # pragma: no cover
     got_request_exception = None  # pragma: no cover
     request_started = None  # pragma: no cover
@@ -46,46 +48,66 @@ class FlaskIntegration:
             raise ImportError("Flask is not installed")
 
         self.flask_app = flask_app
-        self.client = client or ErrorTracker()
+        self.client = resolve_client(client)
 
         # Setup request handlers
         got_request_exception.connect(self._handle_exception, flask_app)
         request_started.connect(self._handle_request_started, flask_app)
 
-        # Add teardown handler
-        @flask_app.teardown_appcontext
-        def teardown(exc):
-            if exc:
-                self._handle_exception(flask_app, exc)
+        # Close the per-request scope opened in _handle_request_started.
+        flask_app.teardown_request(self._handle_request_teardown)
+        # Report errors raised in app contexts outside a request (CLI commands,
+        # `with app.app_context():` jobs). Request errors are already reported
+        # by got_request_exception and are skipped.
+        flask_app.teardown_appcontext(self._handle_appcontext_teardown)
+
+    def _handle_request_teardown(self, exc=None):
+        """Pop the per-request scope"""
+        if g is None or self.client is None:
+            return
+        tokens = g.get("_xrayradar_scope_tokens")
+        if tokens:
+            self.client.pop_scope(tokens.pop())
+
+    def _handle_appcontext_teardown(self, exc=None):
+        """Report an exception that ended an app context, unless already reported"""
+        if exc is None or self.client is None or _was_reported(exc):
+            return
+        _mark_reported(exc)
+        self.client.capture_exception(exc, tags={"framework": "flask"})
 
     def _handle_request_started(self, sender, **extra):
         """Handle request started signal"""
         if not self.client or not request:
             return
 
-        # Clear breadcrumbs for new request
-        self.client.clear_breadcrumbs()
+        # Isolate this request's context and breadcrumbs from other requests.
+        # Tokens are kept as a stack so two integrations on one app unwind in order.
+        if g is not None:
+            tokens = g.get("_xrayradar_scope_tokens")
+            if tokens is None:
+                tokens = []
+                g._xrayradar_scope_tokens = tokens
+            tokens.append(self.client.push_scope(isolated=True))
 
-        # Add request breadcrumb
+        # Add request breadcrumb (query string only with send_default_pii)
+        send_pii = bool(getattr(self.client, "send_default_pii", False))
+        query_string = request.query_string.decode('utf-8') if request.query_string else None
         self.client.add_breadcrumb(
             message=f"{request.method} {request.path}",
             category="http",
             data={
                 "method": request.method,
-                "url": request.url,
+                "url": request.url if send_pii else request.url.split("?", 1)[0],
                 "path": request.path,
-                "query_string": request.query_string.decode('utf-8') if request.query_string else None,
+                "query_string": query_string if send_pii else None,
             }
         )
 
         # Set request context
         headers = dict(request.headers)
         # Filter sensitive headers
-        sensitive_headers = {'authorization', 'cookie', 'set-cookie'}
-        filtered_headers = {
-            k: v for k, v in headers.items()
-            if k.lower() not in sensitive_headers
-        }
+        filtered_headers = filter_headers(headers)
 
         request_context = RequestModel(
             url=request.url,
@@ -117,11 +139,7 @@ class FlaskIntegration:
         request_data = {}
         if request:
             headers = dict(request.headers)
-            sensitive_headers = {'authorization', 'cookie', 'set-cookie'}
-            filtered_headers = {
-                k: v for k, v in headers.items()
-                if k.lower() not in sensitive_headers
-            }
+            filtered_headers = filter_headers(headers)
 
             request_data = {
                 "url": request.url,
@@ -132,11 +150,23 @@ class FlaskIntegration:
             }
 
         # Capture exception with request context
+        _mark_reported(exception)
         self.client.capture_exception(
             exception,
             request=request_data,
             tags={"framework": "flask"},
         )
+
+
+def _mark_reported(exc: BaseException) -> None:
+    try:
+        exc.__xrayradar_reported__ = True  # type: ignore[attr-defined]
+    except Exception:  # pragma: no cover - exceptions with __slots__
+        pass  # nosec B110
+
+
+def _was_reported(exc: BaseException) -> bool:
+    return bool(getattr(exc, "__xrayradar_reported__", False))
 
 
 # Convenience function for easy setup

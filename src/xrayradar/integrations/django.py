@@ -4,8 +4,9 @@ Django integration for error tracking
 
 from typing import Optional
 
-from ..client import ErrorTracker, get_client
+from ..client import ErrorTracker, get_client, resolve_client
 from ..models import Request as RequestModel
+from ..scrubbing import filter_headers
 
 try:
     from django.core.signals import got_request_exception, request_started
@@ -24,7 +25,7 @@ class DjangoIntegration:
         Args:
             client: ErrorTracker client instance
         """
-        self.client = client or ErrorTracker()
+        self.client = resolve_client(client)
 
         if got_request_exception and request_started:
             self._setup_handlers()
@@ -39,34 +40,37 @@ class DjangoIntegration:
         if not self.client:
             return
 
-        # Clear breadcrumbs for new request
-        self.client.clear_breadcrumbs()
+        # Per-request isolation is handled by ErrorTrackerMiddleware's scope;
+        # never clear or mutate shared state here.
 
         # Try to get request from kwargs
         request = kwargs.get('request')
         if not request:
             return
 
-        # Add request breadcrumb
+        self._record_request(request)
+        self._record_user(request)
+
+    def _record_request(self, request) -> None:
+        """Add the request breadcrumb and request context to the current scope"""
+        # Add request breadcrumb (query string only with send_default_pii)
+        send_pii = bool(getattr(self.client, "send_default_pii", False))
+        url = request.build_absolute_uri()
         self.client.add_breadcrumb(
             message=f"{request.method} {request.path}",
             category="http",
             data={
                 "method": request.method,
-                "url": request.build_absolute_uri(),
+                "url": url if send_pii else url.split("?", 1)[0],
                 "path": request.path,
-                "query_string": request.META.get('QUERY_STRING', ''),
+                "query_string": request.META.get('QUERY_STRING', '') if send_pii else None,
             }
         )
 
         # Set request context
         headers = dict(request.headers) if hasattr(request, 'headers') else {}
         # Filter sensitive headers
-        sensitive_headers = {'authorization', 'cookie', 'set-cookie'}
-        filtered_headers = {
-            k: v for k, v in headers.items()
-            if k.lower() not in sensitive_headers
-        }
+        filtered_headers = filter_headers(headers)
 
         request_context = RequestModel(
             url=request.build_absolute_uri(),
@@ -88,7 +92,8 @@ class DjangoIntegration:
             "env": request_context.env,
         })
 
-        # Set user context if authenticated
+    def _record_user(self, request) -> None:
+        """Set the authenticated user (if any) on the current scope"""
         if hasattr(request, 'user') and hasattr(request.user, 'is_authenticated') and request.user.is_authenticated:
             user_data = {
                 "id": str(getattr(request.user, 'id', None)),
@@ -116,11 +121,7 @@ class DjangoIntegration:
         if request:
             headers = dict(request.headers) if hasattr(
                 request, 'headers') else {}
-            sensitive_headers = {'authorization', 'cookie', 'set-cookie'}
-            filtered_headers = {
-                k: v for k, v in headers.items()
-                if k.lower() not in sensitive_headers
-            }
+            filtered_headers = filter_headers(headers)
             request_data = {
                 "url": request.build_absolute_uri(),
                 "method": request.method,
@@ -152,23 +153,38 @@ class ErrorTrackerMiddleware:
 
     def __init__(self, get_response):
         self.get_response = get_response
-        self.client = get_client() or ErrorTracker()
+        self.client = resolve_client(get_client())
         self.integration = DjangoIntegration(self.client)
 
     def __call__(self, request):
-        response = self.get_response(request)
-        return response
+        # Each request gets its own scope (user, request data, breadcrumbs).
+        new_scope = getattr(self.client, "new_scope", None)
+        if new_scope is None:
+            return self.get_response(request)
+        with new_scope(isolated=True):
+            record_request = getattr(self.integration, "_record_request", None)
+            if record_request is not None and hasattr(request, "build_absolute_uri"):
+                try:
+                    record_request(request)
+                except Exception:  # never break the request because of the SDK
+                    self.client.add_breadcrumb(
+                        message=f"{request.method} {request.path}", category="http", type="http")
+            return self.get_response(request)
 
     def process_exception(self, request, exception):
         """Process exception through error tracker"""
         if self.client:
+            # request.user is set by AuthenticationMiddleware, which may run after
+            # this middleware's __call__, so record the user here.
+            record_user = getattr(self.integration, "_record_user", None)
+            if record_user is not None:
+                try:
+                    record_user(request)
+                except Exception:  # pragma: no cover - lazy user loading can fail
+                    pass  # nosec B110
             headers = dict(request.headers) if hasattr(
                 request, 'headers') else {}
-            sensitive_headers = {'authorization', 'cookie', 'set-cookie'}
-            filtered_headers = {
-                k: v for k, v in headers.items()
-                if k.lower() not in sensitive_headers
-            }
+            filtered_headers = filter_headers(headers)
             request_data = {
                 "url": request.build_absolute_uri(),
                 "method": request.method,
@@ -182,7 +198,6 @@ class ErrorTrackerMiddleware:
                 request=request_data,
                 tags={"framework": "django"},
             )
-            self.client.flush(timeout=1.0)
         return None
 
 

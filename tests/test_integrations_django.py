@@ -102,7 +102,8 @@ def test_django_integration_handle_request_started_sets_context_and_user(monkeyp
     integration = DjangoIntegration(client=client)  # type: ignore[arg-type]
     integration._handle_request_started(None, request=DummyDjangoRequest())
 
-    assert ("clear_breadcrumbs",) in client.calls
+    # Shared state must not be cleared per request (scopes isolate requests).
+    assert ("clear_breadcrumbs",) not in client.calls
     assert any(call[0] == "add_breadcrumb" for call in client.calls)
     assert any(call[0] == "set_context" and call[1]
                == "request" for call in client.calls)
@@ -129,7 +130,7 @@ def test_django_integration_handle_request_started_no_request_is_noop():
         client=FakeClient())  # type: ignore[arg-type]
     integration._handle_request_started(None)
 
-    assert calls == ["clear_breadcrumbs"]
+    assert calls == []
 
 
 def test_django_get_client_ip_prefers_x_forwarded_for():
@@ -182,7 +183,8 @@ def test_django_middleware_process_exception_captures_and_flushes(monkeypatch):
     assert captured["tags"]["framework"] == "django"
     assert captured["request"]["url"] == "http://testserver/path"
     assert "Authorization" not in captured["request"]["headers"]
-    assert captured["flushed"] == 1.0
+    # No blocking flush inside the request.
+    assert "flushed" not in captured
 
 
 def test_init_django_integration_returns_instance(monkeypatch):

@@ -1,434 +1,369 @@
 import asyncio
-import importlib
-import sys
-from types import SimpleNamespace
 
 import pytest
 
 from xrayradar.client import ErrorTracker
-from xrayradar.integrations.fastapi import FastAPIIntegration
+from xrayradar.integrations import fastapi as fastapi_integration
+from xrayradar.integrations.fastapi import (
+    ErrorTrackerMiddleware,
+    FastAPIIntegration,
+    XrayRadarMiddleware,
+    _request_info,
+)
+from xrayradar.transport import Transport
 
 
-def test_fastapi_integration_captures_exception(monkeypatch):
-    captured = {}
+class RecordingTransport(Transport):
+    def __init__(self):
+        self.events = []
 
-    class FakeClient:
-        def capture_exception(self, exc, request=None, tags=None, **kwargs):
-            captured["exc"] = exc
-            captured["request"] = request
-            captured["tags"] = tags
-            return "event-id"
+    def send_event(self, event_data):
+        self.events.append(event_data)
 
-    class DummyURL:
-        def __init__(self):
-            self.path = "/error"
-            self.query = "a=1"
-            self.hostname = "testserver"
-            self.port = 8000
-
-        def __str__(self):
-            return "http://testserver/error?a=1"
-
-    class DummyClient:
-        host = "127.0.0.1"
-
-    class DummyFastAPIRequest:
-        method = "GET"
-        url = DummyURL()
-        client = DummyClient()
-        headers = {"User-Agent": "pytest", "Authorization": "Bearer secret"}
-
-    integration = FastAPIIntegration(fastapi_app=None)
-    integration.client = FakeClient()  # type: ignore[assignment]
-
-    async def run():
-        with pytest.raises(RuntimeError):
-            await integration._handle_exception(DummyFastAPIRequest(), RuntimeError("boom"))
-
-    asyncio.run(run())
-
-    assert isinstance(captured.get("exc"), RuntimeError)
-    assert captured["tags"]["framework"] == "fastapi"
-    assert captured["request"]["url"] == "http://testserver/error?a=1"
-    assert "Authorization" not in captured["request"]["headers"]
-
-
-def test_fastapi_integration_init_app_and_middleware_dispatch(monkeypatch):
-    # Stub the fastapi/starlette imports so the integration module enables middleware.
-    fastapi_mod = SimpleNamespace()
-
-    class RequestValidationError(Exception):
+    def flush(self, timeout=None):
         pass
 
-    class FastAPI:
-        def __init__(self):
-            self.handlers = []
-            self.middlewares = []
 
-        def add_exception_handler(self, exc_type, handler):
-            self.handlers.append((exc_type, handler))
+def make_tracker(**kwargs):
+    transport = RecordingTransport()
+    tracker = ErrorTracker(transport=transport, **kwargs)
+    return tracker, transport
 
-        def add_middleware(self, middleware_cls, **kwargs):
-            self.middlewares.append((middleware_cls, kwargs))
 
-    class Request:
-        method = "GET"
+def http_scope(path="/", method="GET", query=b"", headers=None):
+    return {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": method,
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode(),
+        "root_path": "",
+        "query_string": query,
+        "headers": headers if headers is not None else [
+            (b"host", b"testserver"),
+            (b"user-agent", b"pytest"),
+            (b"authorization", b"Bearer secret"),
+        ],
+        "client": ("127.0.0.1", 12345),
+        "server": ("testserver", 80),
+    }
 
-        class _URL:
-            path = "/x"
-            query = ""
-            hostname = "h"
-            port = 80
 
-            def __str__(self):
-                return "http://h/x"
+async def call_asgi(app, scope):
+    sent = []
 
-        url = _URL()
-        client = None
-        headers = {"cookie": "x", "X": "1"}
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
 
-    fastapi_mod.FastAPI = FastAPI
-    fastapi_mod.Request = Request
+    async def send(message):
+        sent.append(message)
 
-    fastapi_ex_mod = SimpleNamespace(
-        RequestValidationError=RequestValidationError)
+    await app(scope, receive, send)
+    return sent
 
-    starlette_mw_mod = SimpleNamespace()
 
-    class BaseHTTPMiddleware:
-        def __init__(self, app):
-            self.app = app
+def status_of(messages):
+    return next(m["status"] for m in messages if m["type"] == "http.response.start")
 
-    starlette_mw_mod.BaseHTTPMiddleware = BaseHTTPMiddleware
 
-    starlette_exc_mod = SimpleNamespace(HTTPException=type(
-        "StarletteHTTPException", (Exception,), {}))
+# -- pure ASGI tests (no FastAPI needed) --------------------------------------
 
-    monkeypatch.setitem(sys.modules, "fastapi", fastapi_mod)
-    monkeypatch.setitem(sys.modules, "fastapi.exceptions", fastapi_ex_mod)
-    monkeypatch.setitem(
-        sys.modules, "starlette.middleware.base", starlette_mw_mod)
-    monkeypatch.setitem(sys.modules, "starlette.exceptions", starlette_exc_mod)
 
-    import xrayradar.integrations.fastapi as fastapi_integration
+def make_app(status=200, exc=None, on_call=None):
+    async def app(scope, receive, send):
+        if on_call:
+            await on_call(scope)
+        if exc is not None:
+            raise exc
+        await send({"type": "http.response.start", "status": status, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok"})
 
-    importlib.reload(fastapi_integration)
+    return app
 
-    app = fastapi_integration.FastAPI()
 
-    captured = {"n": 0}
+def test_middleware_captures_and_reraises_unhandled_exception():
+    tracker, transport = make_tracker()
+    mw = XrayRadarMiddleware(make_app(exc=RuntimeError("boom")), client=tracker)
 
-    class FakeClient:
-        def __init__(self):
-            self.breadcrumbs = 0
-            self.contexts = []
+    with pytest.raises(RuntimeError, match="boom"):
+        asyncio.run(call_asgi(mw, http_scope("/error", query=b"a=1")))
 
-        def clear_breadcrumbs(self):
-            self.breadcrumbs += 1
+    assert len(transport.events) == 1
+    event = transport.events[0]
+    assert event["exception"]["values"][0]["type"] == "RuntimeError"
+    assert event["contexts"]["tags"]["framework"] == "fastapi"
+    request = event["contexts"]["request"]
+    assert request["url"] == "http://testserver/error"  # query stripped without PII
+    assert request["method"] == "GET"
+    assert "authorization" not in request["headers"]
+    assert event["breadcrumbs"][-1]["message"] == "GET /error"
 
-        def add_breadcrumb(self, **kwargs):
-            self.contexts.append(("breadcrumb", kwargs))
+
+@pytest.mark.parametrize("status", [200, 404, 422])
+def test_middleware_passes_through_responses_untouched(status):
+    tracker, transport = make_tracker()
+    mw = XrayRadarMiddleware(make_app(status=status), client=tracker)
+
+    messages = asyncio.run(call_asgi(mw, http_scope()))
 
-        def set_context(self, context_type, context_data):
-            self.contexts.append((context_type, context_data))
+    assert status_of(messages) == status
+    assert transport.events == []
 
-        def capture_exception(self, *a, **k):
-            captured["n"] += 1
 
-        def capture_message(self, *a, **k):
-            captured["n"] += 1
+def test_middleware_reports_5xx_only_when_opted_in():
+    tracker, transport = make_tracker()
+    mw = XrayRadarMiddleware(make_app(status=503), client=tracker)
+    assert status_of(asyncio.run(call_asgi(mw, http_scope()))) == 503
+    assert transport.events == []
 
-    client = FakeClient()
-    integration = fastapi_integration.FastAPIIntegration()
-    integration.init_app(app, client=client)
+    mw = XrayRadarMiddleware(make_app(status=503), client=tracker,
+                             capture_server_errors=True)
+    asyncio.run(call_asgi(mw, http_scope("/down")))
+    assert len(transport.events) == 1
+    event = transport.events[0]
+    assert event["level"] == "error"
+    assert event["message"] == "HTTP 503: GET /down"
+    assert event["contexts"]["tags"]["http_status"] == "503"
 
-    assert len(app.handlers) == 3
-    assert len(app.middlewares) == 1
+    mw = XrayRadarMiddleware(make_app(status=404), client=tracker,
+                             capture_server_errors=True)
+    asyncio.run(call_asgi(mw, http_scope()))
+    assert len(transport.events) == 1  # 4xx never reported
 
-    middleware_cls, kwargs = app.middlewares[0]
-    middleware = middleware_cls(app, **kwargs)
 
-    class DummyReq:
-        method = "GET"
+def test_middleware_passes_through_non_http_scopes():
+    tracker, transport = make_tracker()
+    seen = []
 
-        class _URL:
-            path = "/x"
-            query = "a=1"
-            hostname = "h"
-            port = 80
+    async def app(scope, receive, send):
+        seen.append(scope["type"])
 
-            def __str__(self):
-                return "http://h/x?a=1"
+    mw = XrayRadarMiddleware(app, client=tracker)
+    asyncio.run(mw({"type": "lifespan"}, None, None))
+    assert seen == ["lifespan"]
 
-        url = _URL()
-        client = None
-        headers = {"authorization": "secret", "x": "1"}
+    mw.client = None
+    asyncio.run(mw(http_scope(), None, None))
+    assert seen == ["lifespan", "http"]
 
-    async def call_next(_req):
-        return "ok"
 
-    async def run_dispatch():
-        await middleware.dispatch(DummyReq(), call_next)
+def test_concurrent_requests_do_not_share_context():
+    tracker, transport = make_tracker(send_default_pii=True)
 
-    asyncio.run(run_dispatch())
+    async def on_call(scope):
+        tracker.set_user(id=scope["path"])
+        tracker.add_breadcrumb(message=f"work {scope['path']}")
+        await asyncio.sleep(0.01)  # interleave the two requests
+        raise ValueError(scope["path"])
 
-    # Exercise validation and http exception handlers.
-    async def run_handlers():
-        with pytest.raises(RequestValidationError):
-            await integration._handle_validation_error(DummyReq(), RequestValidationError("bad"))
+    mw = XrayRadarMiddleware(make_app(on_call=on_call), client=tracker)
 
-        StarletteHTTPException = fastapi_integration.StarletteHTTPException
-        exc = StarletteHTTPException("boom")
-        exc.status_code = 400
-        exc.detail = "bad"
-        with pytest.raises(StarletteHTTPException):
-            await integration._handle_http_exception(DummyReq(), exc)
+    async def one(path):
+        with pytest.raises(ValueError):
+            await call_asgi(mw, http_scope(path))
 
-    asyncio.run(run_handlers())
-    assert captured["n"] >= 2
+    async def both():
+        await asyncio.gather(one("/a"), one("/b"))
 
+    asyncio.run(both())
 
-def test_fastapi_integration_init_app_importerror_when_fastapi_missing(monkeypatch):
-    import xrayradar.integrations.fastapi as fastapi_mod
+    assert len(transport.events) == 2
+    for event in transport.events:
+        path = event["exception"]["values"][0]["value"]
+        assert event["contexts"]["request"]["url"] == f"http://testserver{path}"
+        assert event["contexts"]["user"]["id"] == path
+        assert [b["message"] for b in event["breadcrumbs"]] == [
+            f"GET {path}", f"work {path}"]
 
-    integration = fastapi_mod.FastAPIIntegration()
-    monkeypatch.setattr(fastapi_mod, "FastAPI", None)
-
-    with pytest.raises(ImportError):
-        integration.init_app(object(), client=ErrorTracker(
-            debug=True))  # type: ignore[arg-type]
+    # Nothing leaked into the process-wide context.
+    assert tracker._context.request is None
+    assert tracker._context.user is None
+    assert tracker._breadcrumbs == []
 
 
-def test_fastapi_integration_constructor_auto_inits_when_app_passed(monkeypatch):
-    # Stub modules so the integration sees FastAPI at import time.
-    fastapi_mod = SimpleNamespace()
+def test_request_info_builds_url_and_filters_headers():
+    info = _request_info({
+        "type": "http",
+        "scheme": "https",
+        "path": "/api/x",
+        "root_path": "/api",
+        "query_string": b"q=1",
+        "headers": [(b"cookie", b"s=1"), (b"x-a", b"1"), (b"x-a", b"2")],
+        "server": ("example.com", 8443),
+        "client": None,
+    })
+    assert info["url"] == "https://example.com:8443/api/x?q=1"
+    assert info["headers"] == {"x-a": "1, 2"}
+    assert info["env"]["REMOTE_ADDR"] == "unknown"
+    assert info["env"]["SERVER_PORT"] == "8443"
 
-    class FastAPI:
-        def __init__(self):
-            self.handlers = []
-            self.middlewares = []
+    info = _request_info({"type": "websocket", "path": "/ws", "root_path": "/r",
+                          "scheme": "wss"})
+    assert info["url"] == "wss://localhost/r/ws"
+    assert info["method"] == "WEBSOCKET"
+    assert info["env"]["SERVER_PORT"] == "443"
 
-        def add_exception_handler(self, exc_type, handler):
-            self.handlers.append((exc_type, handler))
 
-        def add_middleware(self, middleware_cls, **kwargs):
-            self.middlewares.append((middleware_cls, kwargs))
+def test_error_tracker_middleware_alias():
+    assert ErrorTrackerMiddleware is XrayRadarMiddleware
 
-    fastapi_mod.FastAPI = FastAPI
-    fastapi_mod.Request = object
-    fastapi_ex_mod = SimpleNamespace(RequestValidationError=type(
-        "RequestValidationError", (Exception,), {}))
-    starlette_mw_mod = SimpleNamespace(BaseHTTPMiddleware=type(
-        "BaseHTTPMiddleware", (), {"__init__": lambda self, app: None}))
-    starlette_exc_mod = SimpleNamespace(HTTPException=type(
-        "StarletteHTTPException", (Exception,), {}))
 
-    monkeypatch.setitem(sys.modules, "fastapi", fastapi_mod)
-    monkeypatch.setitem(sys.modules, "fastapi.exceptions", fastapi_ex_mod)
-    monkeypatch.setitem(
-        sys.modules, "starlette.middleware.base", starlette_mw_mod)
-    monkeypatch.setitem(sys.modules, "starlette.exceptions", starlette_exc_mod)
+# -- integration wiring --------------------------------------------------------
 
-    import xrayradar.integrations.fastapi as fastapi_integration
-    importlib.reload(fastapi_integration)
 
-    app = fastapi_integration.FastAPI()
-    integration = fastapi_integration.FastAPIIntegration(app)
-    assert len(app.handlers) == 3
-    assert len(app.middlewares) == 1
+class FakeApp:
+    def __init__(self):
+        self.middlewares = []
+        self.handlers = []
 
+    def add_middleware(self, cls, **kwargs):
+        self.middlewares.append((cls, kwargs))
 
-def test_fastapi_handlers_raise_when_no_client(monkeypatch):
-    import xrayradar.integrations.fastapi as fastapi_mod
+    def add_exception_handler(self, *a):  # pragma: no cover - must not be called
+        self.handlers.append(a)
 
-    integration = fastapi_mod.FastAPIIntegration()
-    integration.client = None
 
-    class DummyReq:
-        method = "GET"
-        url = SimpleNamespace(query="", __str__=lambda self: "http://x")
-        headers = {}
-        client = None
+def test_integration_adds_middleware_and_no_exception_handlers(monkeypatch):
+    monkeypatch.setattr(fastapi_integration, "FastAPI", object)
+    tracker, _ = make_tracker()
+    app = FakeApp()
 
-    async def run():
-        with pytest.raises(RuntimeError):
-            await integration._handle_exception(DummyReq(), RuntimeError("x"))
-
-    asyncio.run(run())
-
+    integration = FastAPIIntegration(app, tracker)  # README form: (app, tracker)
 
-def test_fastapi_middleware_dispatch_skips_when_client_none(monkeypatch):
-    # Reload with stubs so ErrorTrackerMiddleware exists.
-    fastapi_mod = SimpleNamespace()
-
-    class FastAPI:
-        def __init__(self):
-            self.handlers = []
-            self.middlewares = []
-
-        def add_exception_handler(self, exc_type, handler):
-            self.handlers.append((exc_type, handler))
-
-        def add_middleware(self, middleware_cls, **kwargs):
-            self.middlewares.append((middleware_cls, kwargs))
-
-    class Request:
-        method = "GET"
-        url = SimpleNamespace(path="/", query="", hostname="h",
-                              port=80, __str__=lambda self: "http://h/")
-        headers = {}
-        client = None
-
-    fastapi_mod.FastAPI = FastAPI
-    fastapi_mod.Request = Request
-    fastapi_ex_mod = SimpleNamespace(RequestValidationError=type(
-        "RequestValidationError", (Exception,), {}))
-    starlette_mw_mod = SimpleNamespace(BaseHTTPMiddleware=type(
-        "BaseHTTPMiddleware", (), {"__init__": lambda self, app: None}))
-    starlette_exc_mod = SimpleNamespace(HTTPException=type(
-        "StarletteHTTPException", (Exception,), {}))
-
-    monkeypatch.setitem(sys.modules, "fastapi", fastapi_mod)
-    monkeypatch.setitem(sys.modules, "fastapi.exceptions", fastapi_ex_mod)
-    monkeypatch.setitem(
-        sys.modules, "starlette.middleware.base", starlette_mw_mod)
-    monkeypatch.setitem(sys.modules, "starlette.exceptions", starlette_exc_mod)
-
-    import xrayradar.integrations.fastapi as fastapi_integration
-    importlib.reload(fastapi_integration)
-
-    middleware = fastapi_integration.ErrorTrackerMiddleware(
-        app=None, client=None)
-    middleware.client = None
-
-    async def call_next(_req):
-        return "ok"
-
-    async def run():
-        out = await middleware.dispatch(Request(), call_next)
-        assert out == "ok"
-
-    asyncio.run(run())
-
-
-def test_fastapi_middleware_is_none_when_base_http_middleware_missing(monkeypatch):
-    # Force the import block to fail by providing a starlette.middleware.base module
-    # that does NOT provide BaseHTTPMiddleware.
-    fastapi_mod = SimpleNamespace(FastAPI=object, Request=object)
-    fastapi_ex_mod = SimpleNamespace(RequestValidationError=type(
-        "RequestValidationError", (Exception,), {}))
-    starlette_mw_mod = SimpleNamespace()
-    starlette_exc_mod = SimpleNamespace(HTTPException=type(
-        "StarletteHTTPException", (Exception,), {}))
-
-    monkeypatch.setitem(sys.modules, "fastapi", fastapi_mod)
-    monkeypatch.setitem(sys.modules, "fastapi.exceptions", fastapi_ex_mod)
-    monkeypatch.setitem(
-        sys.modules, "starlette.middleware.base", starlette_mw_mod)
-    monkeypatch.setitem(sys.modules, "starlette.exceptions", starlette_exc_mod)
-
-    import xrayradar.integrations.fastapi as fastapi_integration
-    importlib.reload(fastapi_integration)
-    assert fastapi_integration.ErrorTrackerMiddleware is None
-
-
-def test_init_fastapi_integration_returns_instance(monkeypatch):
-    # Reload with stubs so init_fastapi_integration can construct successfully.
-    fastapi_mod = SimpleNamespace()
-
-    class FastAPI:
-        def __init__(self):
-            self.handlers = []
-            self.middlewares = []
-
-        def add_exception_handler(self, exc_type, handler):
-            self.handlers.append((exc_type, handler))
-
-        def add_middleware(self, middleware_cls, **kwargs):
-            self.middlewares.append((middleware_cls, kwargs))
-
-    fastapi_mod.FastAPI = FastAPI
-    fastapi_mod.Request = object
-    fastapi_ex_mod = SimpleNamespace(RequestValidationError=type(
-        "RequestValidationError", (Exception,), {}))
-    starlette_mw_mod = SimpleNamespace(BaseHTTPMiddleware=type(
-        "BaseHTTPMiddleware", (), {"__init__": lambda self, app: None}))
-    starlette_exc_mod = SimpleNamespace(HTTPException=type(
-        "StarletteHTTPException", (Exception,), {}))
-
-    monkeypatch.setitem(sys.modules, "fastapi", fastapi_mod)
-    monkeypatch.setitem(sys.modules, "fastapi.exceptions", fastapi_ex_mod)
-    monkeypatch.setitem(
-        sys.modules, "starlette.middleware.base", starlette_mw_mod)
-    monkeypatch.setitem(sys.modules, "starlette.exceptions", starlette_exc_mod)
-
-    import xrayradar.integrations.fastapi as fastapi_integration
-    importlib.reload(fastapi_integration)
-
-    app = fastapi_integration.FastAPI()
-    client = ErrorTracker(debug=True)
+    assert integration.client is tracker
+    assert app.handlers == []
+    assert app.middlewares == [
+        (XrayRadarMiddleware, {"client": tracker, "capture_server_errors": False})]
+
+
+def test_integration_init_app_later_and_options(monkeypatch):
+    monkeypatch.setattr(fastapi_integration, "FastAPI", object)
+    tracker, _ = make_tracker()
+    app = FakeApp()
+
+    integration = FastAPIIntegration()
+    integration.init_app(app, client=tracker, capture_server_errors=True)
+    assert app.middlewares[0][1]["capture_server_errors"] is True
+
+    app2 = FakeApp()
     integration = fastapi_integration.init_fastapi_integration(
-        app, client=client)
-    assert isinstance(integration, fastapi_integration.FastAPIIntegration)
-    assert integration.client is client
+        app2, client=tracker, capture_server_errors=True)
+    assert isinstance(integration, FastAPIIntegration)
+    assert integration.client is tracker
+    assert app2.middlewares[0][1] == {"client": tracker, "capture_server_errors": True}
 
 
-def test_fastapi_handlers_raise_validation_and_http_when_no_client(monkeypatch):
-    # Reload with stubs so RequestValidationError / StarletteHTTPException are concrete.
-    fastapi_mod = SimpleNamespace()
+def test_init_app_importerror_when_fastapi_missing(monkeypatch):
+    monkeypatch.setattr(fastapi_integration, "FastAPI", None)
+    with pytest.raises(ImportError):
+        FastAPIIntegration().init_app(object(), client=ErrorTracker(debug=True))
 
-    class FastAPI:
-        def __init__(self):
-            self.handlers = []
-            self.middlewares = []
 
-        def add_exception_handler(self, exc_type, handler):
-            self.handlers.append((exc_type, handler))
+# -- real FastAPI app ----------------------------------------------------------
 
-        def add_middleware(self, middleware_cls, **kwargs):
-            self.middlewares.append((middleware_cls, kwargs))
 
-    class Request:
-        method = "GET"
-        url = SimpleNamespace(path="/", query="", hostname="h",
-                              port=80, __str__=lambda self: "http://h/")
-        headers = {}
-        client = None
+def test_real_fastapi_keeps_status_codes_and_captures_errors():
+    fastapi = pytest.importorskip("fastapi")
+    from pydantic import BaseModel
 
-    class RequestValidationError(Exception):
-        pass
+    tracker, transport = make_tracker()
+    app = fastapi.FastAPI()
 
-    class StarletteHTTPException(Exception):
-        def __init__(self, msg):
-            super().__init__(msg)
-            self.status_code = 400
-            self.detail = "bad"
+    class Item(BaseModel):
+        n: int
 
-    fastapi_mod.FastAPI = FastAPI
-    fastapi_mod.Request = Request
-    fastapi_ex_mod = SimpleNamespace(
-        RequestValidationError=RequestValidationError)
-    starlette_mw_mod = SimpleNamespace(BaseHTTPMiddleware=type(
-        "BaseHTTPMiddleware", (), {"__init__": lambda self, app: None}))
-    starlette_exc_mod = SimpleNamespace(HTTPException=StarletteHTTPException)
+    @app.get("/missing")
+    async def missing():
+        raise fastapi.HTTPException(status_code=404, detail="nope")
 
-    monkeypatch.setitem(sys.modules, "fastapi", fastapi_mod)
-    monkeypatch.setitem(sys.modules, "fastapi.exceptions", fastapi_ex_mod)
-    monkeypatch.setitem(
-        sys.modules, "starlette.middleware.base", starlette_mw_mod)
-    monkeypatch.setitem(sys.modules, "starlette.exceptions", starlette_exc_mod)
+    @app.get("/unauthorized")
+    async def unauthorized():
+        raise fastapi.HTTPException(status_code=401, detail="no")
 
-    import xrayradar.integrations.fastapi as fastapi_integration
-    importlib.reload(fastapi_integration)
+    @app.post("/items")
+    async def items(item: Item):
+        return item
 
-    integration = fastapi_integration.FastAPIIntegration()
-    integration.client = None
+    @app.get("/teapot")
+    async def teapot():
+        raise KeyError("custom")
 
-    async def run():
-        with pytest.raises(RequestValidationError):
-            await integration._handle_validation_error(Request(), RequestValidationError("bad"))
+    @app.get("/boom")
+    async def boom():
+        raise RuntimeError("boom")
 
-        with pytest.raises(StarletteHTTPException):
-            await integration._handle_http_exception(Request(), StarletteHTTPException("boom"))
+    @app.exception_handler(KeyError)
+    async def handle_key_error(request, exc):
+        return fastapi.responses.JSONResponse({"handled": True}, status_code=418)
 
-    asyncio.run(run())
+    FastAPIIntegration(app, tracker)
+
+    def request(path, method="GET"):
+        return asyncio.run(call_asgi(app, http_scope(path, method=method,
+                                                     headers=[(b"host", b"testserver")])))
+
+    assert status_of(request("/missing")) == 404
+    assert status_of(request("/unauthorized")) == 401
+    assert status_of(request("/items", method="POST")) == 422
+    assert status_of(request("/teapot")) == 418  # app's own handler still runs
+    assert transport.events == []
+
+    with pytest.raises(RuntimeError):
+        request("/boom")
+    assert len(transport.events) == 1
+    assert transport.events[0]["exception"]["values"][0]["value"] == "boom"
+
+
+def test_request_breadcrumb_has_no_query_string_without_pii():
+    tracker, transport = make_tracker()
+    mw = XrayRadarMiddleware(make_app(exc=RuntimeError("boom")), client=tracker)
+
+    with pytest.raises(RuntimeError):
+        asyncio.run(call_asgi(mw, http_scope(
+            "/reset-password", query=b"token=secret&email=alice%40example.com")))
+
+    event = transport.events[0]
+    assert "token=secret" not in str(event)
+    crumb = event["breadcrumbs"][0]
+    assert crumb["data"]["url"] == "http://testserver/reset-password"
+    assert crumb["data"]["query_string"] is None
+
+
+def test_request_breadcrumb_keeps_query_string_with_pii():
+    tracker, transport = make_tracker(send_default_pii=True)
+    mw = XrayRadarMiddleware(make_app(exc=RuntimeError("boom")), client=tracker)
+
+    with pytest.raises(RuntimeError):
+        asyncio.run(call_asgi(mw, http_scope("/p", query=b"a=1")))
+
+    crumb = transport.events[0]["breadcrumbs"][0]
+    assert crumb["data"]["url"] == "http://testserver/p?a=1"
+    assert crumb["data"]["query_string"] == "a=1"
+
+
+def test_middleware_drops_ip_and_credential_headers_without_pii():
+    tracker, transport = make_tracker()
+    mw = XrayRadarMiddleware(make_app(exc=RuntimeError("boom")), client=tracker)
+    headers = [(b"host", b"testserver"), (b"x-forwarded-for", b"203.0.113.7"),
+               (b"proxy-authorization", b"Basic abc"), (b"user-agent", b"pytest")]
+
+    with pytest.raises(RuntimeError):
+        asyncio.run(call_asgi(mw, http_scope("/", headers=headers)))
+
+    sent = transport.events[0]["contexts"]["request"]["headers"]
+    assert sent == {"host": "testserver", "user-agent": "pytest"}
+
+
+def test_middleware_keeps_ip_header_but_not_credentials_with_pii():
+    tracker, transport = make_tracker(send_default_pii=True)
+    mw = XrayRadarMiddleware(make_app(exc=RuntimeError("boom")), client=tracker)
+    headers = [(b"host", b"testserver"), (b"x-forwarded-for", b"203.0.113.7"),
+               (b"proxy-authorization", b"Basic abc")]
+
+    with pytest.raises(RuntimeError):
+        asyncio.run(call_asgi(mw, http_scope("/", headers=headers)))
+
+    sent = transport.events[0]["contexts"]["request"]["headers"]
+    assert sent == {"host": "testserver", "x-forwarded-for": "203.0.113.7"}

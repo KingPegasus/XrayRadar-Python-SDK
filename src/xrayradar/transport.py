@@ -2,8 +2,12 @@
 Transport layer for sending events to the error tracking server
 """
 
+import copy
 import json
+import logging
 import os
+import queue
+import threading
 import time
 from abc import ABC, abstractmethod
 from typing import Dict, Any, Optional
@@ -13,6 +17,11 @@ import requests
 
 from .exceptions import TransportError, RateLimitedError, InvalidDsnError
 from .version import get_version
+
+DEFAULT_TIMEOUT = 5.0
+DEFAULT_QUEUE_SIZE = 100
+
+_logger = logging.getLogger(__name__)
 
 
 class Transport(ABC):
@@ -54,7 +63,7 @@ class HttpTransport(Transport):
         self,
         dsn: str,
         auth_token: Optional[str] = None,
-        timeout: float = 10.0,
+        timeout: float = DEFAULT_TIMEOUT,
         verify_ssl: bool = True,
         max_payload_size: int = 100 * 1024,  # 100KB
     ):
@@ -63,6 +72,7 @@ class HttpTransport(Transport):
 
         Args:
             dsn: Data Source Name (e.g., "https://public_key@host/project_id")
+            auth_token: Token sent as X-Xrayradar-Token (falls back to XRAYRADAR_AUTH_TOKEN)
             timeout: Request timeout in seconds
             verify_ssl: Whether to verify SSL certificates
             max_payload_size: Maximum payload size in bytes
@@ -216,9 +226,169 @@ class HttpTransport(Transport):
         return truncated
 
     def flush(self, timeout: Optional[float] = None) -> None:
-        """Flush any pending events (no-op for HTTP transport)"""
-        # HTTP transport sends events immediately, so no flushing needed
+        """No-op: HttpTransport sends synchronously. Wrap it in BackgroundTransport
+        to send off the calling thread."""
         pass
+
+    def close(self) -> None:
+        """Close the underlying HTTP session"""
+        try:
+            self.session.close()
+        except Exception as e:  # pragma: no cover
+            _logger.debug("xrayradar: error closing HTTP session: %s", e)
+
+
+_STOP = object()
+
+
+def _should_log(count: int) -> bool:
+    """Log the 1st, 10th, 100th, ... occurrence to avoid flooding logs."""
+    while count >= 10 and count % 10 == 0:
+        count //= 10
+    return count == 1
+
+
+class BackgroundTransport(Transport):
+    """Sends events from a daemon worker thread so callers never block on I/O.
+
+    Events are put on a bounded queue. When the queue is full, new events are
+    dropped and counted in ``dropped_events``. ``flush(timeout)`` waits until the
+    queue has drained (or the timeout expires).
+    """
+
+    def __init__(self, transport: Transport, queue_size: int = DEFAULT_QUEUE_SIZE):
+        if queue_size <= 0:
+            raise ValueError(f"queue_size must be positive, got {queue_size}")
+        self.transport = transport
+        self.queue_size = queue_size
+        self.dropped_events = 0
+        self._failed_sends = 0
+        self._counter_lock = threading.Lock()
+        self._queue: "queue.Queue[Any]" = queue.Queue(maxsize=queue_size)
+        self._lock = threading.Lock()
+        self._thread: Optional[threading.Thread] = None
+        self._pid: Optional[int] = None
+        self._closed = False
+
+    def _ensure_worker(self) -> bool:
+        """Start the worker thread if needed. Returns False if it can't be started."""
+        pid = os.getpid()
+        thread = self._thread
+        if thread is not None and thread.is_alive() and self._pid == pid:
+            return True
+        with self._lock:
+            thread = self._thread
+            if thread is not None and thread.is_alive() and self._pid == pid:
+                return True
+            if self._pid is not None and self._pid != pid:
+                # Forked: the parent's queue (and its locks) can't be trusted.
+                self._queue = queue.Queue(maxsize=self.queue_size)
+            thread = threading.Thread(
+                target=self._worker, args=(self._queue,),
+                name="xrayradar-transport", daemon=True)
+            try:
+                thread.start()
+            except RuntimeError:
+                # e.g. interpreter shutdown: new threads can't be started.
+                return False
+            self._thread = thread
+            self._pid = pid
+            return True
+
+    def _worker(self, q: "queue.Queue[Any]") -> None:
+        while True:
+            item = q.get()
+            try:
+                if item is _STOP:
+                    return
+                self.transport.send_event(item)
+            except Exception as e:
+                with self._counter_lock:
+                    self._failed_sends += 1
+                    failed = self._failed_sends
+                if _should_log(failed):
+                    _logger.warning(
+                        "xrayradar: failed to send event (%d failures so far): %s", failed, e)
+            finally:
+                q.task_done()
+
+    def send_event(self, event_data: Dict[str, Any]) -> None:
+        """Queue an event for sending. Never blocks."""
+        if self._closed:
+            return
+        # Snapshot now: the worker serializes later, and the caller may still
+        # mutate objects referenced by the event (e.g. breadcrumb data dicts).
+        try:
+            event_data = copy.deepcopy(event_data)
+        except Exception as e:  # uncopyable values: send the live data rather than nothing
+            _logger.debug("xrayradar: could not snapshot event: %s", e)
+        if not self._ensure_worker():
+            # No worker available (interpreter shutting down): best effort, inline.
+            self.transport.send_event(event_data)
+            return
+        try:
+            self._queue.put_nowait(event_data)
+        except queue.Full:
+            with self._counter_lock:
+                self.dropped_events += 1
+                dropped = self.dropped_events
+            if _should_log(dropped):
+                _logger.warning(
+                    "xrayradar: event queue full (%d), dropping event (%d dropped so far)",
+                    self.queue_size, dropped)
+
+    def flush(self, timeout: Optional[float] = None) -> bool:
+        """Wait for queued events to be sent.
+
+        Args:
+            timeout: Maximum seconds to wait; None waits until the queue drains.
+
+        Returns:
+            True if the queue drained, False if the timeout expired first.
+        """
+        if self._pid is not None and self._pid != os.getpid():
+            return True  # the queue belongs to the parent process
+        q = self._queue
+        deadline = None if timeout is None else time.monotonic() + timeout
+        with q.all_tasks_done:
+            while q.unfinished_tasks:
+                if deadline is None:
+                    q.all_tasks_done.wait()
+                else:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return False
+                    q.all_tasks_done.wait(remaining)
+        # Then let the wrapped transport flush anything it buffers itself.
+        remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+        inner = self.transport.flush(remaining)
+        return inner is not False
+
+    def close(self, timeout: Optional[float] = 2.0) -> None:
+        """Flush (up to ``timeout`` seconds), stop the worker and close the inner transport."""
+        if self._closed:
+            return
+        deadline = None if timeout is None else time.monotonic() + timeout
+        self.flush(timeout)
+        self._closed = True
+        thread = self._thread
+        if thread is not None and thread.is_alive() and self._pid == os.getpid():
+            try:
+                self._queue.put_nowait(_STOP)
+            except queue.Full:
+                pass  # daemon thread; it dies with the process
+            remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+            thread.join(remaining)
+            if thread.is_alive():
+                # Still sending: don't close the session under it (requests
+                # sessions aren't thread-safe). The daemon thread ends with the process.
+                return
+        inner_close = getattr(self.transport, "close", None)
+        if callable(inner_close):
+            try:
+                inner_close()
+            except Exception as e:  # pragma: no cover
+                _logger.debug("xrayradar: error closing transport: %s", e)
 
 
 class DebugTransport(Transport):
