@@ -43,11 +43,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - README: documented all `ErrorTracker` parameters, including transport kwargs, `send_default_pii` and `queue_size`. Also documented background sending and flushing, the `sys.excepthook` replacement, how to disable the SDK, per-request scopes, the new FastAPI behaviour, and a `before_send` scrubbing example.
 - `fastapi` added to the `dev` extra so CI runs the real-FastAPI integration test.
 - Upgraded all locked dependencies in `uv.lock`.
-- Raised the minimum versions in `pyproject.toml` to the latest releases: `requests>=2.34.2` and `python-json-logger>=4.2.0`, plus all extras and dev tools. Where the newest release needs a newer Python than 3.10, the floor depends on the Python version:
-  - Django 5.2.20 below Python 3.12, 6.1.4 from 3.12.
-  - FastAPI 0.162.5 below Python 3.11, 0.165.2 from 3.11.
-  - black and flake8 likewise.
-- Build requires `setuptools>=84.2.1`. The license is now declared as an SPDX expression (`license = "MIT"`, `license-files`), replacing the deprecated table form and the license classifier.
+- Runtime and framework minimums are unchanged from 0.5.1 (`requests>=2.25.0`, `python-json-logger>=2.0.0`, Flask 2.0+, Django 3.0+, DRF 3.14+, FastAPI 0.68+, Graphene 3.0+), so upgrading the SDK never forces an upgrade of your stack. The test suite passes against these lowest versions.
+- Dev tooling in the `dev` extra (pytest, black, flake8, mypy, bandit, pip-audit) now requires current releases; it is only installed by contributors.
+- Build requires `setuptools>=77`. The license is now declared as an SPDX expression (`license = "MIT"`, `license-files`), replacing the deprecated table form and the license classifier.
 
 ## [0.5.1] - 2026-11-14
 

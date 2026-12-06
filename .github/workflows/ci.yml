@@ -42,6 +42,26 @@ jobs:
           # The coverage report on Pages persists independently and is updated on each push
           retention-days: 30
 
+  test-lowest:
+    # Runs the suite against the lowest versions pyproject.toml allows, so the
+    # published minimums stay real and users are never forced to upgrade.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+
+      - name: Install lowest allowed versions
+        run: |
+          python -m pip install --upgrade pip uv
+          uv pip install --system --resolution lowest-direct -e ".[flask,django,fastapi,graphene,drf]" "pytest>=8" "pyyaml>=6"
+
+      - name: Run tests
+        run: pytest -q
+
   security:
     runs-on: ubuntu-latest
     steps:
