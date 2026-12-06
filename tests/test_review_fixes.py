@@ -1,4 +1,4 @@
-"""Regression tests for issues found in code review of the 0.6 changes."""
+"""Regression tests for issues found in code review of the 1.0.0 changes."""
 
 import logging
 import threading

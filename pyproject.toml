@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "xrayradar"
-version = "0.5.1"
+version = "1.0.0"
 description = "A Python error tracking SDK"
 authors = [{name = "xrayradar", email = "dev@xrayradar.com"}]
 license = "MIT"
@@ -12,7 +12,7 @@ license-files = ["LICENSE"]
 readme = "README.md"
 requires-python = ">=3.10"
 classifiers = [
-    "Development Status :: 3 - Alpha",
+    "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Developers",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.10",
