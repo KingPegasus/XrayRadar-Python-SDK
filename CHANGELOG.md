@@ -16,13 +16,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Security:** HTTP breadcrumbs no longer send full URLs and query strings when `send_default_pii` is False. Before this fix, the request context had its query removed, but the request breadcrumb on the same event still carried it, which could expose reset tokens, OAuth codes or emails. The FastAPI, Flask and Django integrations no longer record the query, and the client now also strips `url` queries and `query_string` from all breadcrumbs (and scrubs breadcrumb messages) before sending.
 - **Security:** client-IP headers set by proxies and CDNs (`X-Forwarded-For`, `X-Real-IP`, `Forwarded`, `CF-Connecting-IP`, `True-Client-IP` and similar) are now dropped when `send_default_pii` is False. Before this fix, end-user IPs reached the server through these headers even though `REMOTE_ADDR` was stripped.
 - **Security:** all integrations now share one credential-header filter (`xrayradar.scrubbing.filter_headers`). It adds Proxy-Authorization, X-Auth-Token and CSRF-token headers to the list. DRF and Graphene previously recorded headers unfiltered, so with `send_default_pii=True` they sent Authorization and Cookie values.
+- The logging integration ignores the SDK's own `xrayradar.*` log records and doesn't re-enter while capturing. Previously the transport's "queue full" and "failed to send" warnings could be captured as events, causing a recursion or an endless event loop. Those warnings are now logged only on the 1st, 10th, 100th, ... occurrence.
+- Without `send_default_pii`, the event fingerprint is scrubbed as well. `capture_message` uses the message as the fingerprint, so it could carry database values.
+- The scrubber now also handles expression-index keys such as `Key (lower(email::text))=(...)`.
+- `BackgroundTransport` copies each event before queueing it, so later changes by the caller can't alter or break the payload. `flush()` also flushes the wrapped transport. `close()` keeps within its timeout and doesn't close the HTTP session while the worker is still sending.
+- Integrations that aren't given a client now use the configured tracker (`xrayradar.resolve_client`). Previously they called `ErrorTracker()`, which reset the singleton with no DSN and disabled tracking.
+- The exit handler is registered once per process instead of on every `ErrorTracker(...)` call, so shutdown no longer waits once per registration.
+- Flask: errors that end an app context outside a request (CLI commands, `with app.app_context():` jobs) are reported again, while request errors are still reported only once. Per-request scope tokens are kept as a stack, so registering the integration twice no longer leaves a stale scope on the thread.
+- Django: the middleware now records the request context and the authenticated user on each request's scope.
+- `new_scope()` / `push_scope()` start with a copy of the surrounding scope; pass `isolated=True` for an empty one. `pop_scope()` tolerates a token that was already used.
+- `capture_*(tags={...})` skips `None` values.
+- FastAPI: `SERVER_NAME` is parsed correctly for IPv6 hosts, and the `root_path` prefix check no longer matches partial path segments.
 - The Django middleware no longer calls a blocking `flush(timeout=1.0)` on every captured exception.
 - Flask: an unhandled exception is reported once (by `got_request_exception`), not again on app-context teardown.
 
 ### Added
 - `ErrorTracker.new_scope()`, `push_scope()`, `pop_scope()`, `get_scope()`.
 - `xrayradar.scrubbing.scrub_text`. Without `send_default_pii`, database values in the event message and exception value are replaced with `[Filtered]`: PostgreSQL `Key (...)=(...)` and `Failing row contains (...)`, and SQLAlchemy `[parameters: ...]`.
-- `capture_*(tags={...})` merges into the event's tags (previously stored under `extra["tags"]`).
+- `capture_*(tags={...})` merges into the event's tags (previously stored under `extra["tags"]`). **Breaking** for `before_send` hooks that read `event.contexts.extra["tags"]`.
 - `FastAPIIntegration(app, client)` accepts the client as the second argument, as the README shows.
 
 ### Changed

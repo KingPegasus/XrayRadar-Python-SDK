@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
-from ..client import ErrorTracker, get_client
+from ..client import ErrorTracker, get_client, resolve_client
 from ..scrubbing import filter_headers
 
 
@@ -25,9 +25,7 @@ class GrapheneIntegration:
         try:
             return next_(root, info, **kwargs)
         except Exception as exc:
-            client = self.client or get_client()
-            if client is None:
-                client = ErrorTracker()
+            client = resolve_client(self.client or get_client())
 
             request = getattr(info, "context", None)
             request_data: Optional[dict[str, Any]] = None

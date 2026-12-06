@@ -4,7 +4,7 @@ Flask integration for error tracking
 
 from typing import Optional
 
-from ..client import ErrorTracker
+from ..client import ErrorTracker, resolve_client
 from ..models import Request as RequestModel
 from ..scrubbing import filter_headers
 
@@ -48,7 +48,7 @@ class FlaskIntegration:
             raise ImportError("Flask is not installed")
 
         self.flask_app = flask_app
-        self.client = client or ErrorTracker()
+        self.client = resolve_client(client)
 
         # Setup request handlers
         got_request_exception.connect(self._handle_exception, flask_app)
@@ -56,14 +56,25 @@ class FlaskIntegration:
 
         # Close the per-request scope opened in _handle_request_started.
         flask_app.teardown_request(self._handle_request_teardown)
+        # Report errors raised in app contexts outside a request (CLI commands,
+        # `with app.app_context():` jobs). Request errors are already reported
+        # by got_request_exception and are skipped.
+        flask_app.teardown_appcontext(self._handle_appcontext_teardown)
 
     def _handle_request_teardown(self, exc=None):
         """Pop the per-request scope"""
         if g is None or self.client is None:
             return
-        token = g.pop("_xrayradar_scope_token", None)
-        if token is not None:
-            self.client.pop_scope(token)
+        tokens = g.get("_xrayradar_scope_tokens")
+        if tokens:
+            self.client.pop_scope(tokens.pop())
+
+    def _handle_appcontext_teardown(self, exc=None):
+        """Report an exception that ended an app context, unless already reported"""
+        if exc is None or self.client is None or _was_reported(exc):
+            return
+        _mark_reported(exc)
+        self.client.capture_exception(exc, tags={"framework": "flask"})
 
     def _handle_request_started(self, sender, **extra):
         """Handle request started signal"""
@@ -71,8 +82,13 @@ class FlaskIntegration:
             return
 
         # Isolate this request's context and breadcrumbs from other requests.
+        # Tokens are kept as a stack so two integrations on one app unwind in order.
         if g is not None:
-            g._xrayradar_scope_token = self.client.push_scope()
+            tokens = g.get("_xrayradar_scope_tokens")
+            if tokens is None:
+                tokens = []
+                g._xrayradar_scope_tokens = tokens
+            tokens.append(self.client.push_scope(isolated=True))
 
         # Add request breadcrumb (query string only with send_default_pii)
         send_pii = bool(getattr(self.client, "send_default_pii", False))
@@ -134,11 +150,23 @@ class FlaskIntegration:
             }
 
         # Capture exception with request context
+        _mark_reported(exception)
         self.client.capture_exception(
             exception,
             request=request_data,
             tags={"framework": "flask"},
         )
+
+
+def _mark_reported(exc: BaseException) -> None:
+    try:
+        exc.__xrayradar_reported__ = True  # type: ignore[attr-defined]
+    except Exception:  # pragma: no cover - exceptions with __slots__
+        pass  # nosec B110
+
+
+def _was_reported(exc: BaseException) -> bool:
+    return bool(getattr(exc, "__xrayradar_reported__", False))
 
 
 # Convenience function for easy setup

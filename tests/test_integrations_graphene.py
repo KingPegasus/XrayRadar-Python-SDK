@@ -45,7 +45,7 @@ def test_graphene_middleware_captures_exception(monkeypatch):
     assert captured["request"]["url"] == "http://testserver/graphql"
 
 
-def test_graphene_middleware_creates_client_when_missing(monkeypatch):
+def test_graphene_middleware_resolves_client_when_missing(monkeypatch):
     import xrayradar.integrations.graphene as graphene_mod
 
     # Force get_client() to return None.
@@ -54,13 +54,13 @@ def test_graphene_middleware_creates_client_when_missing(monkeypatch):
     created = {"n": 0}
 
     class FakeClient:
-        def __init__(self, *a, **k):
-            created["n"] += 1
-
         def capture_exception(self, exc, request=None, tags=None, **kwargs):
+            created["n"] += 1
             raise exc
 
-    monkeypatch.setattr(graphene_mod, "ErrorTracker", FakeClient)
+    # Falls back to resolve_client (existing tracker) instead of ErrorTracker(),
+    # which would reconfigure the singleton with no DSN.
+    monkeypatch.setattr(graphene_mod, "resolve_client", lambda c=None: c or FakeClient())
 
     middleware = graphene_mod.GrapheneIntegration(client=None)
     info = SimpleNamespace(context=None, operation=None)

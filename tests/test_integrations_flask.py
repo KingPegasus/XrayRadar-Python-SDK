@@ -70,9 +70,14 @@ def test_flask_integration_init_app_and_request_started_and_teardown(monkeypatch
     class FakeFlaskApp:
         def __init__(self):
             self._teardown_fns = []
+            self._appctx_teardown_fns = []
 
         def teardown_request(self, fn):
             self._teardown_fns.append(fn)
+            return fn
+
+        def teardown_appcontext(self, fn):
+            self._appctx_teardown_fns.append(fn)
             return fn
 
     class FakeG(dict):
@@ -107,8 +112,8 @@ def test_flask_integration_init_app_and_request_started_and_teardown(monkeypatch
     captured = {"calls": []}
 
     class FakeClient:
-        def push_scope(self):
-            captured["calls"].append("push_scope")
+        def push_scope(self, isolated=False):
+            captured["calls"].append(("push_scope", isolated))
             return "token"
 
         def pop_scope(self, token):
@@ -134,8 +139,8 @@ def test_flask_integration_init_app_and_request_started_and_teardown(monkeypatch
 
     # Exercise request_started handler.
     integration._handle_request_started(app)
-    assert "push_scope" in captured["calls"]
-    assert fake_g["_xrayradar_scope_token"] == "token"
+    assert ("push_scope", True) in captured["calls"]
+    assert fake_g["_xrayradar_scope_tokens"] == ["token"]
     assert any(c[0] == "add_breadcrumb" for c in captured["calls"]
                if isinstance(c, tuple))
     ctx_calls = [c for c in captured["calls"]
@@ -149,12 +154,28 @@ def test_flask_integration_init_app_and_request_started_and_teardown(monkeypatch
     # got_request_exception already does).
     app._teardown_fns[0](RuntimeError("boom"))
     assert ("pop_scope", "token") in captured["calls"]
-    assert "_xrayradar_scope_token" not in fake_g
+    assert fake_g["_xrayradar_scope_tokens"] == []
     assert not any(c[0] == "capture_exception" for c in captured["calls"]
                    if isinstance(c, tuple))
-    integration._handle_exception(app, RuntimeError("boom"))
-    assert any(c[0] == "capture_exception" for c in captured["calls"]
-               if isinstance(c, tuple))
+
+    def captures():
+        return [c for c in captured["calls"]
+                if isinstance(c, tuple) and c[0] == "capture_exception"]
+
+    # A request error is reported once: by got_request_exception, then skipped
+    # by the app-context teardown.
+    request_error = RuntimeError("boom")
+    integration._handle_exception(app, request_error)
+    assert len(captures()) == 1
+    app._appctx_teardown_fns[0](request_error)
+    assert len(captures()) == 1
+
+    # An error in an app context outside a request (CLI, jobs) is reported.
+    app._appctx_teardown_fns[0](ValueError("cli"))
+    assert len(captures()) == 2
+    assert captures()[-1][1] is ValueError
+    app._appctx_teardown_fns[0](None)
+    assert len(captures()) == 2
 
     # Exercise early return when no client (line 114).
     integration.client = None
@@ -167,6 +188,9 @@ def test_init_flask_integration_returns_instance(monkeypatch):
 
     class FakeFlaskApp:
         def teardown_request(self, fn):
+            return fn
+
+        def teardown_appcontext(self, fn):
             return fn
 
     # Avoid real signal wiring.

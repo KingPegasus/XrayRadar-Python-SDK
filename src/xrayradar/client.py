@@ -83,9 +83,39 @@ class Scope:
         with self._lock:
             self._breadcrumbs.clear()
 
+    def fork(self) -> "Scope":
+        """Return a new scope that starts with a copy of this scope's data."""
+        child = Scope(self.max_breadcrumbs)
+        child.user = _safe_copy(self.user)
+        child.request = _safe_copy(self.request)
+        child.tags = dict(self.tags)
+        child.extra = _safe_copy(self.extra)
+        child._breadcrumbs = self.get_breadcrumbs()
+        return child
+
 
 _current_scope: "contextvars.ContextVar[Optional[Scope]]" = contextvars.ContextVar(
     "xrayradar_scope", default=None)
+
+
+_atexit_registered = False
+_atexit_lock = threading.Lock()
+
+
+def _close_at_exit() -> None:
+    """Close the live tracker once at interpreter exit."""
+    ref = ErrorTracker._instance_ref
+    client = ref() if ref else None
+    if client is not None:
+        client.close()
+
+
+def _register_atexit_once() -> None:
+    global _atexit_registered
+    with _atexit_lock:
+        if not _atexit_registered:
+            atexit.register(_close_at_exit)
+            _atexit_registered = True
 
 
 def _close_weak_client(client_ref: "weakref.ReferenceType[ErrorTracker]") -> None:
@@ -200,8 +230,8 @@ class ErrorTracker:
         if self._enabled and self.auto_enabling_integrations and self.dsn:
             self._setup_global_exception_handler()
 
-        # Register cleanup
-        atexit.register(_close_weak_client, weakref.ref(self))
+        # Register cleanup (once per process; closes whichever tracker is live)
+        _register_atexit_once()
 
     def _setup_global_exception_handler(self):
         """Setup global exception handler for uncaught exceptions"""
@@ -321,21 +351,34 @@ class ErrorTracker:
 
     # -- scopes -----------------------------------------------------------
 
-    def push_scope(self) -> "contextvars.Token[Optional[Scope]]":
-        """Activate a fresh scope in the current context; pass the token to pop_scope()."""
-        return _current_scope.set(Scope(self.max_breadcrumbs))
+    def push_scope(self, isolated: bool = False) -> "contextvars.Token[Optional[Scope]]":
+        """Activate a new scope in the current context; pass the token to pop_scope().
+
+        By default the new scope starts with a copy of the active scope's data
+        (user, request, tags, extra, breadcrumbs), so changes inside it don't leak
+        out but the surrounding request context is kept. ``isolated=True`` starts
+        from an empty scope; integrations use it for each incoming request.
+        """
+        parent = None if isolated else _current_scope.get()
+        scope = parent.fork() if parent is not None else Scope(self.max_breadcrumbs)
+        return _current_scope.set(scope)
 
     def pop_scope(self, token: "contextvars.Token[Optional[Scope]]") -> None:
         """Restore the scope that was active before push_scope()."""
         try:
             _current_scope.reset(token)
-        except ValueError:
-            # Token created in a different context; just drop the scope here.
+        except (ValueError, RuntimeError):
+            # Token created in a different context, or already used: just drop
+            # the scope here.
             _current_scope.set(None)
 
     @contextmanager
-    def new_scope(self) -> Iterator[Scope]:
-        """Isolate user/request/tags/extra/breadcrumbs for a block of work.
+    def new_scope(self, isolated: bool = False) -> Iterator[Scope]:
+        """Isolate user/request/tags/extra/breadcrumbs changes for a block of work.
+
+        The block starts with a copy of the surrounding scope (pass
+        ``isolated=True`` to start empty); changes made inside it are discarded
+        when it exits.
 
         Example::
 
@@ -343,7 +386,7 @@ class ErrorTracker:
                 tracker.set_user(id="42")
                 handle_job()
         """
-        token = self.push_scope()
+        token = self.push_scope(isolated=isolated)
         try:
             scope = _current_scope.get()
             assert scope is not None  # nosec B101
@@ -380,7 +423,8 @@ class ErrorTracker:
             extra_context = dict(extra_context)
             tags = extra_context.pop("tags", None)
             if isinstance(tags, dict):
-                ctx.tags.update({str(k): str(v) for k, v in tags.items()})
+                ctx.tags.update(
+                    {str(k): str(v) for k, v in tags.items() if v is not None})
             elif tags is not None:
                 extra_context["tags"] = tags
             ctx.extra.update(_safe_copy(extra_context))
@@ -529,9 +573,14 @@ class ErrorTracker:
         return None
 
     def close(self, timeout: Optional[float] = 2.0) -> None:
-        """Flush pending events (up to ``timeout`` seconds) and release resources"""
+        """Flush pending events (up to ``timeout`` seconds in total) and release resources"""
+        transport = self._transport
+        if isinstance(transport, BackgroundTransport):
+            # Flushes, stops the worker and closes the HTTP session within ``timeout``.
+            transport.close(timeout=timeout)
+            return
         self.flush(timeout)
-        close = getattr(self._transport, "close", None)
+        close = getattr(transport, "close", None)
         if callable(close):
             close()
 
@@ -614,6 +663,11 @@ class ErrorTracker:
                 if isinstance(value, dict) and isinstance(value.get("value"), str):
                     value["value"] = scrub_text(value["value"])
 
+        fingerprint = sanitized.get("fingerprint")
+        if isinstance(fingerprint, list):
+            sanitized["fingerprint"] = [
+                scrub_text(f) if isinstance(f, str) else f for f in fingerprint]
+
         # Breadcrumbs (e.g. the HTTP breadcrumb each integration records) can
         # carry the same URLs and query strings as the request context.
         breadcrumbs = sanitized.get("breadcrumbs")
@@ -688,6 +742,24 @@ def init(**kwargs) -> ErrorTracker:
 def get_client() -> Optional[ErrorTracker]:
     """Get the global error tracker client"""
     return _client
+
+
+def resolve_client(client: Optional[ErrorTracker] = None) -> ErrorTracker:
+    """Return ``client``, else the configured tracker, without reconfiguring it.
+
+    Integrations use this as their default. Calling ``ErrorTracker()`` with no
+    arguments would re-run ``__init__`` on the singleton with no DSN and disable
+    a tracker the app already configured.
+    """
+    if client is not None:
+        return client
+    if _client is not None:
+        return _client
+    ref = ErrorTracker._instance_ref
+    existing = ref() if ref else None
+    if existing is not None and hasattr(existing, "_transport"):
+        return existing
+    return ErrorTracker()
 
 
 def reset_global() -> None:

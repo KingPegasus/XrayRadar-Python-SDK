@@ -11,8 +11,9 @@ data, user and breadcrumbs never leak between concurrent requests.
 """
 
 from typing import Any, Awaitable, Callable, Dict, MutableMapping, Optional
+from urllib.parse import urlsplit
 
-from ..client import ErrorTracker
+from ..client import ErrorTracker, resolve_client
 from ..models import Level
 from ..scrubbing import filter_headers
 
@@ -26,6 +27,7 @@ Message = MutableMapping[str, Any]
 Receive = Callable[[], Awaitable[Message]]
 Send = Callable[[Message], Awaitable[None]]
 ASGIApp = Callable[[Scope, Receive, Send], Awaitable[None]]
+
 
 def _request_info(scope: Scope) -> Dict[str, Any]:
     """Build request context data from an ASGI scope."""
@@ -46,13 +48,18 @@ def _request_info(scope: Scope) -> Dict[str, Any]:
 
     root_path = scope.get("root_path") or ""
     path = scope.get("path") or "/"
-    if root_path and not path.startswith(root_path):
+    if root_path and not (path == root_path or path.startswith(root_path.rstrip("/") + "/")):
         path = root_path + path
 
     query_string = (scope.get("query_string") or b"").decode("latin-1") or None
     url = f"{scheme}://{host}{path}"
     if query_string:
         url = f"{url}?{query_string}"
+
+    try:
+        server_name = urlsplit(f"//{host}").hostname or host
+    except ValueError:
+        server_name = host
 
     client = scope.get("client")
     return {
@@ -63,7 +70,7 @@ def _request_info(scope: Scope) -> Dict[str, Any]:
         "query_string": query_string,
         "env": {
             "REMOTE_ADDR": client[0] if client else "unknown",
-            "SERVER_NAME": host.split(":", 1)[0],
+            "SERVER_NAME": server_name,
             "SERVER_PORT": str(server[1]) if server and server[1] else ("443" if scheme in ("https", "wss") else "80"),
         },
     }
@@ -83,7 +90,7 @@ class XrayRadarMiddleware:
     def __init__(self, app: ASGIApp, client: Optional[ErrorTracker] = None,
                  capture_server_errors: bool = False):
         self.app = app
-        self.client = client if client is not None else ErrorTracker()
+        self.client = resolve_client(client)
         self.capture_server_errors = capture_server_errors
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
@@ -92,7 +99,7 @@ class XrayRadarMiddleware:
             await self.app(scope, receive, send)
             return
 
-        token = client.push_scope()
+        token = client.push_scope(isolated=True)
         try:
             info = _request_info(scope)
             send_pii = bool(getattr(client, "send_default_pii", False))
@@ -186,7 +193,7 @@ class FastAPIIntegration:
             raise ImportError("FastAPI is not installed")
 
         self.fastapi_app = fastapi_app
-        self.client = client or self.client or ErrorTracker()
+        self.client = resolve_client(client or self.client)
         if capture_server_errors is not None:
             self.capture_server_errors = capture_server_errors
 

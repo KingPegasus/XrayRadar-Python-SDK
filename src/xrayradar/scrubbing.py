@@ -18,7 +18,9 @@ FILTERED = "[Filtered]"
 
 _PATTERNS: List[Tuple[Pattern[str], str]] = [
     # Postgres unique / foreign key violations: Key (col, col2)=(v1, v2) ...
-    (re.compile(r"(Key \([^)]*\)=\().*?(\)(?=[\s.,;]|$))", re.MULTILINE),
+    # The column list may contain one level of nested parentheses, as with
+    # expression indexes: Key (lower(email::text))=(...)
+    (re.compile(r"(Key \((?:[^()]|\([^()]*\))*\)=\().*?(\)(?=[\s.,;]|$))", re.MULTILINE),
      r"\1" + FILTERED + r"\2"),
     # Postgres not-null / check violations: Failing row contains (...).
     (re.compile(r"(Failing row contains \().*(\)\.?)\s*$", re.MULTILINE),

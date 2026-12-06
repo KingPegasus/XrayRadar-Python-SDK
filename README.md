@@ -234,8 +234,15 @@ You can open a scope yourself, for background jobs for example:
 with tracker.new_scope():
     tracker.set_user(id=job.user_id)
     tracker.add_breadcrumb("job started", category="job")
-    run(job)  # errors captured here carry only this job's context
+    run(job)  # changes made here are discarded when the block exits
 ```
+
+A `new_scope()` block starts with a copy of the surrounding scope, so inside a request
+it keeps the request's context and user. Pass `new_scope(isolated=True)` to start from
+an empty scope.
+
+Integrations that aren't given a client use the tracker you configured with
+`xrayradar.init()`, or the existing `ErrorTracker` instance, without reconfiguring it.
 
 ## Framework Integrations
 

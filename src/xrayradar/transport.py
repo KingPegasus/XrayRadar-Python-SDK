@@ -2,6 +2,7 @@
 Transport layer for sending events to the error tracking server
 """
 
+import copy
 import json
 import logging
 import os
@@ -240,6 +241,13 @@ class HttpTransport(Transport):
 _STOP = object()
 
 
+def _should_log(count: int) -> bool:
+    """Log the 1st, 10th, 100th, ... occurrence to avoid flooding logs."""
+    while count >= 10 and count % 10 == 0:
+        count //= 10
+    return count == 1
+
+
 class BackgroundTransport(Transport):
     """Sends events from a daemon worker thread so callers never block on I/O.
 
@@ -254,6 +262,8 @@ class BackgroundTransport(Transport):
         self.transport = transport
         self.queue_size = queue_size
         self.dropped_events = 0
+        self._failed_sends = 0
+        self._counter_lock = threading.Lock()
         self._queue: "queue.Queue[Any]" = queue.Queue(maxsize=queue_size)
         self._lock = threading.Lock()
         self._thread: Optional[threading.Thread] = None
@@ -293,7 +303,12 @@ class BackgroundTransport(Transport):
                     return
                 self.transport.send_event(item)
             except Exception as e:
-                _logger.warning("xrayradar: failed to send event: %s", e)
+                with self._counter_lock:
+                    self._failed_sends += 1
+                    failed = self._failed_sends
+                if _should_log(failed):
+                    _logger.warning(
+                        "xrayradar: failed to send event (%d failures so far): %s", failed, e)
             finally:
                 q.task_done()
 
@@ -301,6 +316,12 @@ class BackgroundTransport(Transport):
         """Queue an event for sending. Never blocks."""
         if self._closed:
             return
+        # Snapshot now: the worker serializes later, and the caller may still
+        # mutate objects referenced by the event (e.g. breadcrumb data dicts).
+        try:
+            event_data = copy.deepcopy(event_data)
+        except Exception as e:  # uncopyable values: send the live data rather than nothing
+            _logger.debug("xrayradar: could not snapshot event: %s", e)
         if not self._ensure_worker():
             # No worker available (interpreter shutting down): best effort, inline.
             self.transport.send_event(event_data)
@@ -308,10 +329,13 @@ class BackgroundTransport(Transport):
         try:
             self._queue.put_nowait(event_data)
         except queue.Full:
-            self.dropped_events += 1
-            _logger.warning(
-                "xrayradar: event queue full (%d), dropping event (%d dropped so far)",
-                self.queue_size, self.dropped_events)
+            with self._counter_lock:
+                self.dropped_events += 1
+                dropped = self.dropped_events
+            if _should_log(dropped):
+                _logger.warning(
+                    "xrayradar: event queue full (%d), dropping event (%d dropped so far)",
+                    self.queue_size, dropped)
 
     def flush(self, timeout: Optional[float] = None) -> bool:
         """Wait for queued events to be sent.
@@ -335,19 +359,30 @@ class BackgroundTransport(Transport):
                     if remaining <= 0:
                         return False
                     q.all_tasks_done.wait(remaining)
-        return True
+        # Then let the wrapped transport flush anything it buffers itself.
+        remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+        inner = self.transport.flush(remaining)
+        return inner is not False
 
     def close(self, timeout: Optional[float] = 2.0) -> None:
         """Flush (up to ``timeout`` seconds), stop the worker and close the inner transport."""
         if self._closed:
             return
+        deadline = None if timeout is None else time.monotonic() + timeout
         self.flush(timeout)
         self._closed = True
-        if self._thread is not None and self._thread.is_alive():
+        thread = self._thread
+        if thread is not None and thread.is_alive() and self._pid == os.getpid():
             try:
                 self._queue.put_nowait(_STOP)
             except queue.Full:
                 pass  # daemon thread; it dies with the process
+            remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+            thread.join(remaining)
+            if thread.is_alive():
+                # Still sending: don't close the session under it (requests
+                # sessions aren't thread-safe). The daemon thread ends with the process.
+                return
         inner_close = getattr(self.transport, "close", None)
         if callable(inner_close):
             try:
