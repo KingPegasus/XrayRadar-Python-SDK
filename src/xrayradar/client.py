@@ -613,7 +613,35 @@ class ErrorTracker:
             for value in exc.get("values") or []:
                 if isinstance(value, dict) and isinstance(value.get("value"), str):
                     value["value"] = scrub_text(value["value"])
+
+        # Breadcrumbs (e.g. the HTTP breadcrumb each integration records) can
+        # carry the same URLs and query strings as the request context.
+        breadcrumbs = sanitized.get("breadcrumbs")
+        if isinstance(breadcrumbs, list):
+            sanitized["breadcrumbs"] = [
+                self._sanitize_breadcrumb(crumb) for crumb in breadcrumbs]
         return sanitized
+
+    @staticmethod
+    def _strip_url_query(url: str) -> str:
+        """Drop the query string and fragment from a URL."""
+        return url.split("#", 1)[0].split("?", 1)[0]
+
+    def _sanitize_breadcrumb(self, crumb: Any) -> Any:
+        if not isinstance(crumb, dict):
+            return crumb
+        crumb = dict(crumb)
+        if isinstance(crumb.get("message"), str):
+            crumb["message"] = scrub_text(crumb["message"])
+        data = crumb.get("data")
+        if isinstance(data, dict):
+            data = dict(data)
+            if isinstance(data.get("url"), str):
+                data["url"] = self._strip_url_query(data["url"])
+            if "query_string" in data:
+                data["query_string"] = None
+            crumb["data"] = data
+        return crumb
 
     def _filter_headers(self, headers: Dict[str, Any]) -> Dict[str, Any]:
         sensitive = {

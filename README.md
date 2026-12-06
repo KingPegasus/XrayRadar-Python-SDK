@@ -184,7 +184,7 @@ tracker = ErrorTracker(
 By default, `xrayradar` is privacy-first:
 
 - Default PII (such as IP address) is not sent.
-- Query strings are stripped.
+- Query strings are stripped, from the request context and from breadcrumb URLs.
 - Sensitive headers (Authorization, Cookie, Set-Cookie, X-Api-Key) are filtered.
 - Request bodies (`request.data`) are never sent.
 - Values that databases echo into error messages are replaced with `[Filtered]`

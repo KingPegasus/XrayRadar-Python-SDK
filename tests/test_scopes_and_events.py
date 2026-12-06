@@ -337,3 +337,38 @@ def test_is_in_app(path, expected):
 def test_stdlib_frames_not_in_app():
     import json
     assert _is_in_app(json.__file__) is False
+
+
+# -- breadcrumbs must not leak query strings without PII -------------------------
+
+
+def test_breadcrumb_urls_and_query_strings_stripped_without_pii(tracker):
+    tracker.add_breadcrumb(
+        "GET /reset-password",
+        category="http",
+        data={
+            "url": "http://x/reset-password?token=secret&email=alice@example.com#frag",
+            "query_string": "token=secret&email=alice@example.com",
+            "path": "/reset-password",
+        },
+    )
+    tracker.add_breadcrumb("db error", data={"note": POSTGRES_UNIQUE})
+    tracker.add_breadcrumb(f"failed: {POSTGRES_UNIQUE}")
+    tracker.capture_message("x")
+
+    crumbs = tracker.recorded[-1]["breadcrumbs"]
+    assert crumbs[0]["data"] == {
+        "url": "http://x/reset-password", "query_string": None, "path": "/reset-password"}
+    assert "alice@example.com" not in crumbs[2]["message"]
+    assert "token=secret" not in str(tracker.recorded[-1])
+    # The stored breadcrumb itself is untouched; only the outgoing copy is cleaned.
+    assert "token=secret" in tracker._breadcrumbs[0].data["url"]
+
+
+def test_breadcrumb_query_strings_kept_with_pii():
+    transport = RecordingTransport()
+    t = ErrorTracker(transport=transport, send_default_pii=True)
+    t.add_breadcrumb("GET /", data={"url": "http://x/?a=1", "query_string": "a=1"})
+    t.capture_message("x")
+    assert transport.events[0]["breadcrumbs"][0]["data"] == {
+        "url": "http://x/?a=1", "query_string": "a=1"}

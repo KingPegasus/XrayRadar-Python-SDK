@@ -103,15 +103,16 @@ class XrayRadarMiddleware:
         token = client.push_scope()
         try:
             info = _request_info(scope)
+            send_pii = bool(getattr(client, "send_default_pii", False))
             client.add_breadcrumb(
                 message=f"{info['method']} {info['path']}",
                 category="http",
                 type="http",
                 data={
                     "method": info["method"],
-                    "url": info["url"],
+                    "url": info["url"] if send_pii else info["url"].split("?", 1)[0],
                     "path": info["path"],
-                    "query_string": info["query_string"],
+                    "query_string": info["query_string"] if send_pii else None,
                 },
             )
             client.set_context("request", {

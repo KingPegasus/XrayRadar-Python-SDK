@@ -314,3 +314,30 @@ def test_real_fastapi_keeps_status_codes_and_captures_errors():
         request("/boom")
     assert len(transport.events) == 1
     assert transport.events[0]["exception"]["values"][0]["value"] == "boom"
+
+
+def test_request_breadcrumb_has_no_query_string_without_pii():
+    tracker, transport = make_tracker()
+    mw = XrayRadarMiddleware(make_app(exc=RuntimeError("boom")), client=tracker)
+
+    with pytest.raises(RuntimeError):
+        asyncio.run(call_asgi(mw, http_scope(
+            "/reset-password", query=b"token=secret&email=alice%40example.com")))
+
+    event = transport.events[0]
+    assert "token=secret" not in str(event)
+    crumb = event["breadcrumbs"][0]
+    assert crumb["data"]["url"] == "http://testserver/reset-password"
+    assert crumb["data"]["query_string"] is None
+
+
+def test_request_breadcrumb_keeps_query_string_with_pii():
+    tracker, transport = make_tracker(send_default_pii=True)
+    mw = XrayRadarMiddleware(make_app(exc=RuntimeError("boom")), client=tracker)
+
+    with pytest.raises(RuntimeError):
+        asyncio.run(call_asgi(mw, http_scope("/p", query=b"a=1")))
+
+    crumb = transport.events[0]["breadcrumbs"][0]
+    assert crumb["data"]["url"] == "http://testserver/p?a=1"
+    assert crumb["data"]["query_string"] == "a=1"

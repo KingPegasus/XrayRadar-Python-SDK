@@ -73,15 +73,17 @@ class FlaskIntegration:
         if g is not None:
             g._xrayradar_scope_token = self.client.push_scope()
 
-        # Add request breadcrumb
+        # Add request breadcrumb (query string only with send_default_pii)
+        send_pii = bool(getattr(self.client, "send_default_pii", False))
+        query_string = request.query_string.decode('utf-8') if request.query_string else None
         self.client.add_breadcrumb(
             message=f"{request.method} {request.path}",
             category="http",
             data={
                 "method": request.method,
-                "url": request.url,
+                "url": request.url if send_pii else request.url.split("?", 1)[0],
                 "path": request.path,
-                "query_string": request.query_string.decode('utf-8') if request.query_string else None,
+                "query_string": query_string if send_pii else None,
             }
         )
 

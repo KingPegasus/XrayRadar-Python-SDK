@@ -47,15 +47,17 @@ class DjangoIntegration:
         if not request:
             return
 
-        # Add request breadcrumb
+        # Add request breadcrumb (query string only with send_default_pii)
+        send_pii = bool(getattr(self.client, "send_default_pii", False))
+        url = request.build_absolute_uri()
         self.client.add_breadcrumb(
             message=f"{request.method} {request.path}",
             category="http",
             data={
                 "method": request.method,
-                "url": request.build_absolute_uri(),
+                "url": url if send_pii else url.split("?", 1)[0],
                 "path": request.path,
-                "query_string": request.META.get('QUERY_STRING', ''),
+                "query_string": request.META.get('QUERY_STRING', '') if send_pii else None,
             }
         )
 
