@@ -52,9 +52,43 @@ pip install xrayradar[django]
 # For FastAPI
 pip install xrayradar[fastapi]
 
+# For Graphene (GraphQL)
+pip install xrayradar[graphene]
+
+# For Django REST Framework
+pip install xrayradar[drf]
+
 # For development
 pip install xrayradar[dev]
+
+# Several at once
+pip install "xrayradar[django,drf]"
 ```
+
+### Supported versions
+
+**Python:** 3.10, 3.11, 3.12, 3.13, 3.14 and 3.15 (CPython; tested in CI on all six).
+
+| Install | Package | Minimum version |
+|---|---|---|
+| `xrayradar` | requests | 2.34.2 |
+| | python-json-logger | 4.2.0 |
+| `xrayradar[flask]` | Flask | 3.1.3 |
+| `xrayradar[django]` | Django | 5.2.20 on Python 3.10–3.11, 6.1.4 on Python 3.12+ |
+| `xrayradar[drf]` | Django REST Framework | 3.18.3 |
+| `xrayradar[fastapi]` | FastAPI | 0.162.5 on Python 3.10, 0.165.2 on Python 3.11+ |
+| `xrayradar[graphene]` | Graphene | 3.4.3 |
+
+These are minimum versions; newer releases are allowed. The extras only add the
+framework as a dependency: the integrations are plain modules, so `pip install xrayradar`
+alone is enough if your app already has the framework installed.
+
+The FastAPI integration is a pure ASGI middleware, so it also works with plain
+Starlette apps.
+
+Release 0.5.1 and earlier accepted older versions (for example Django 3.0+,
+Flask 2.0+ and FastAPI 0.68+). If you can't upgrade your framework yet, pin
+`pip install "xrayradar==0.5.1"`.
 
 ## Quick Start
 
