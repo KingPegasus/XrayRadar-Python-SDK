@@ -54,7 +54,9 @@ dev = [
     "flake8>=7.5.0; python_version >= '3.11'",
     "mypy>=2.4.1",
     "bandit>=1.9.4",
-    "pip-audit>=2.10.1",
+    # pip-audit pulls in filelock, whose fixed releases (4.3+) need Python 3.11;
+    # CI runs pip-audit on 3.12 only, so it isn't installed on 3.10.
+    "pip-audit>=2.10.1; python_version >= '3.11'",
     "fastapi>=0.162.5; python_version < '3.11'",
     "fastapi>=0.165.2; python_version >= '3.11'",
 ]
