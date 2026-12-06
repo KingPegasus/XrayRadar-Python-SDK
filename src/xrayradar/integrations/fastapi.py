@@ -1,218 +1,221 @@
 """
-FastAPI integration for error tracking
+FastAPI / Starlette integration for error tracking
+
+The integration adds a pure ASGI middleware. It does not register exception
+handlers, so the app's own handlers (and FastAPI's defaults for HTTPException
+and RequestValidationError) keep working: a 404 stays a 404 and a 422 stays a
+422. Unhandled exceptions are captured and re-raised unchanged.
+
+Each request runs in its own scope (see ``ErrorTracker.new_scope``), so request
+data, user and breadcrumbs never leak between concurrent requests.
 """
 
-from typing import Any, Dict, Optional
+from typing import Any, Awaitable, Callable, Dict, MutableMapping, Optional
 
 from ..client import ErrorTracker
-from ..models import Request as RequestModel
+from ..models import Level
 
 try:
-    from fastapi import FastAPI, Request
-    from fastapi.exceptions import RequestValidationError
-    from starlette.middleware.base import BaseHTTPMiddleware
-    from starlette.exceptions import HTTPException as StarletteHTTPException
+    from fastapi import FastAPI
 except ImportError:  # pragma: no cover
     FastAPI = None  # pragma: no cover
-    Request = None  # pragma: no cover
-    Response = None  # pragma: no cover
-    RequestValidationError = None  # pragma: no cover
-    BaseHTTPMiddleware = None  # pragma: no cover
-    StarletteHTTPException = None  # pragma: no cover
+
+Scope = MutableMapping[str, Any]
+Message = MutableMapping[str, Any]
+Receive = Callable[[], Awaitable[Message]]
+Send = Callable[[Message], Awaitable[None]]
+ASGIApp = Callable[[Scope, Receive, Send], Awaitable[None]]
+
+_SENSITIVE_HEADERS = {
+    "authorization",
+    "cookie",
+    "set-cookie",
+    "x-api-key",
+    "x-forwarded-authorization",
+}
+
+
+def _request_info(scope: Scope) -> Dict[str, Any]:
+    """Build request context data from an ASGI scope."""
+    headers: Dict[str, str] = {}
+    for raw_name, raw_value in scope.get("headers") or []:
+        name = raw_name.decode("latin-1")
+        value = raw_value.decode("latin-1")
+        headers[name] = f"{headers[name]}, {value}" if name in headers else value
+
+    scheme = scope.get("scheme") or "http"
+    host = headers.get("host")
+    server = scope.get("server")
+    if not host:
+        if server:
+            host = f"{server[0]}:{server[1]}" if server[1] else str(server[0])
+        else:
+            host = "localhost"
+
+    root_path = scope.get("root_path") or ""
+    path = scope.get("path") or "/"
+    if root_path and not path.startswith(root_path):
+        path = root_path + path
+
+    query_string = (scope.get("query_string") or b"").decode("latin-1") or None
+    url = f"{scheme}://{host}{path}"
+    if query_string:
+        url = f"{url}?{query_string}"
+
+    client = scope.get("client")
+    return {
+        "url": url,
+        "path": path,
+        "method": scope.get("method") or ("WEBSOCKET" if scope.get("type") == "websocket" else "GET"),
+        "headers": {k: v for k, v in headers.items() if k.lower() not in _SENSITIVE_HEADERS},
+        "query_string": query_string,
+        "env": {
+            "REMOTE_ADDR": client[0] if client else "unknown",
+            "SERVER_NAME": host.split(":", 1)[0],
+            "SERVER_PORT": str(server[1]) if server and server[1] else ("443" if scheme in ("https", "wss") else "80"),
+        },
+    }
+
+
+class XrayRadarMiddleware:
+    """Pure ASGI middleware that reports unhandled exceptions.
+
+    Args:
+        app: The wrapped ASGI app
+        client: ErrorTracker to report to (defaults to the singleton)
+        capture_server_errors: Also report responses with status >= 500 that were
+            produced without an unhandled exception (e.g. ``HTTPException(503)``).
+            Client errors (4xx) are never reported.
+    """
+
+    def __init__(self, app: ASGIApp, client: Optional[ErrorTracker] = None,
+                 capture_server_errors: bool = False):
+        self.app = app
+        self.client = client if client is not None else ErrorTracker()
+        self.capture_server_errors = capture_server_errors
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        client = self.client
+        if scope.get("type") not in ("http", "websocket") or client is None:
+            await self.app(scope, receive, send)
+            return
+
+        token = client.push_scope()
+        try:
+            info = _request_info(scope)
+            client.add_breadcrumb(
+                message=f"{info['method']} {info['path']}",
+                category="http",
+                type="http",
+                data={
+                    "method": info["method"],
+                    "url": info["url"],
+                    "path": info["path"],
+                    "query_string": info["query_string"],
+                },
+            )
+            client.set_context("request", {
+                "url": info["url"],
+                "method": info["method"],
+                "headers": info["headers"],
+                "query_string": info["query_string"],
+                "env": info["env"],
+            })
+
+            status: Dict[str, int] = {}
+
+            async def send_wrapper(message: Message) -> None:
+                if message.get("type") == "http.response.start":
+                    status["code"] = int(message.get("status", 0))
+                await send(message)
+
+            try:
+                await self.app(scope, receive, send_wrapper)
+            except Exception as exc:
+                client.capture_exception(exc, tags={"framework": "fastapi"})
+                raise
+
+            code = status.get("code", 0)
+            if self.capture_server_errors and code >= 500:
+                client.capture_message(
+                    f"HTTP {code}: {info['method']} {info['path']}",
+                    level=Level.ERROR,
+                    tags={"framework": "fastapi", "http_status": str(code)},
+                )
+        finally:
+            client.pop_scope(token)
+
+
+# Backwards-compatible name.
+ErrorTrackerMiddleware = XrayRadarMiddleware
 
 
 class FastAPIIntegration:
-    """FastAPI integration for automatic error tracking"""
+    """FastAPI integration for automatic error tracking
 
-    def __init__(self, fastapi_app: Optional[FastAPI] = None):
+    Usage::
+
+        app = FastAPI()
+        tracker = ErrorTracker(dsn="...")
+        FastAPIIntegration(app, tracker)
+    """
+
+    def __init__(self, fastapi_app: Optional[Any] = None,
+                 client: Optional[ErrorTracker] = None,
+                 capture_server_errors: bool = False):
         """
         Initialize FastAPI integration
 
         Args:
-            fastapi_app: FastAPI app instance (optional, can be set later)
+            fastapi_app: FastAPI app instance (optional, can be set later via init_app)
+            client: ErrorTracker client instance (defaults to the singleton)
+            capture_server_errors: Also report 5xx responses that were not caused
+                by an unhandled exception
         """
         self.fastapi_app = fastapi_app
-        self.client: Optional[ErrorTracker] = None
+        self.client: Optional[ErrorTracker] = client
+        self.capture_server_errors = capture_server_errors
 
-        if fastapi_app:
-            self.init_app(fastapi_app)
+        if fastapi_app is not None:
+            self.init_app(fastapi_app, client)
 
-    def init_app(self, fastapi_app: FastAPI, client: Optional[ErrorTracker] = None) -> None:
+    def init_app(self, fastapi_app: Any, client: Optional[ErrorTracker] = None,
+                 capture_server_errors: Optional[bool] = None) -> None:
         """
         Initialize integration with FastAPI app
 
         Args:
-            fastapi_app: FastAPI app instance
+            fastapi_app: FastAPI (or Starlette) app instance
             client: ErrorTracker client instance
+            capture_server_errors: Override the constructor's setting
         """
         if FastAPI is None:
             raise ImportError("FastAPI is not installed")
 
         self.fastapi_app = fastapi_app
-        self.client = client or ErrorTracker()
+        self.client = client or self.client or ErrorTracker()
+        if capture_server_errors is not None:
+            self.capture_server_errors = capture_server_errors
 
-        # Add exception handlers
-        fastapi_app.add_exception_handler(Exception, self._handle_exception)
-        fastapi_app.add_exception_handler(
-            RequestValidationError, self._handle_validation_error)
-        fastapi_app.add_exception_handler(
-            StarletteHTTPException, self._handle_http_exception)
-
-        # Add middleware for request context
-        fastapi_app.add_middleware(ErrorTrackerMiddleware, client=self.client)
-
-    async def _handle_exception(self, request: Request, exc: Exception):
-        """Handle general exceptions"""
-        if not self.client:
-            raise exc  # Re-raise if no client
-
-        # Extract request information
-        request_data = await self._extract_request_data(request)
-
-        # Capture exception
-        self.client.capture_exception(
-            exc,
-            request=request_data,
-            tags={"framework": "fastapi"},
+        fastapi_app.add_middleware(
+            XrayRadarMiddleware,
+            client=self.client,
+            capture_server_errors=self.capture_server_errors,
         )
-
-        # Re-raise the exception
-        raise exc
-
-    async def _handle_validation_error(self, request: Request, exc: RequestValidationError):
-        """Handle request validation errors"""
-        if not self.client:
-            raise exc
-
-        # Extract request information
-        request_data = await self._extract_request_data(request)
-
-        # Capture validation error
-        self.client.capture_exception(
-            exc,
-            request=request_data,
-            tags={"framework": "fastapi", "error_type": "validation"},
-        )
-
-        # Re-raise the exception
-        raise exc
-
-    async def _handle_http_exception(self, request: Request, exc: StarletteHTTPException):
-        """Handle HTTP exceptions"""
-        if not self.client:
-            raise exc
-
-        # Extract request information
-        request_data = await self._extract_request_data(request)
-
-        # Capture HTTP exception
-        self.client.capture_message(
-            f"HTTP {exc.status_code}: {exc.detail}",
-            level="warning" if exc.status_code < 500 else "error",
-            request=request_data,
-            tags={"framework": "fastapi", "http_status": str(exc.status_code)},
-        )
-
-        # Re-raise the exception
-        raise exc
-
-    async def _extract_request_data(self, request: Request) -> Dict[str, Any]:
-        """Extract request data for context"""
-        headers = dict(request.headers)
-        # Filter sensitive headers
-        sensitive_headers = {'authorization', 'cookie', 'set-cookie'}
-        filtered_headers = {
-            k: v for k, v in headers.items()
-            if k.lower() not in sensitive_headers
-        }
-
-        return {
-            "url": str(request.url),
-            "method": request.method,
-            "headers": filtered_headers,
-            "query_string": str(request.url.query) if request.url.query else None,
-            "remote_addr": request.client.host if request.client else None,
-        }
-
-
-if BaseHTTPMiddleware is not None:
-    class ErrorTrackerMiddleware(BaseHTTPMiddleware):
-        """Middleware for FastAPI error tracking"""
-
-        def __init__(self, app, client: Optional[ErrorTracker] = None):
-            super().__init__(app)
-            self.client = client or ErrorTracker()
-
-        async def dispatch(self, request: Request, call_next):
-            """Process request and track context"""
-            if not self.client:
-                return await call_next(request)
-
-            # Clear breadcrumbs for new request
-            self.client.clear_breadcrumbs()
-
-            # Add request breadcrumb
-            self.client.add_breadcrumb(
-                message=f"{request.method} {request.url.path}",
-                category="http",
-                data={
-                    "method": request.method,
-                    "url": str(request.url),
-                    "path": request.url.path,
-                    "query_string": str(request.url.query) if request.url.query else None,
-                }
-            )
-
-            # Set request context
-            headers = dict(request.headers)
-            sensitive_headers = {'authorization', 'cookie', 'set-cookie'}
-            filtered_headers = {
-                k: v for k, v in headers.items()
-                if k.lower() not in sensitive_headers
-            }
-
-            request_context = RequestModel(
-                url=str(request.url),
-                method=request.method,
-                headers=filtered_headers,
-                query_string=str(
-                    request.url.query) if request.url.query else None,
-                env={
-                    'REMOTE_ADDR': request.client.host if request.client else 'unknown',
-                    'SERVER_NAME': request.url.hostname,
-                    'SERVER_PORT': str(request.url.port) if request.url.port else '80',
-                }
-            )
-
-            self.client.set_context("request", {
-                "url": request_context.url,
-                "method": request_context.method,
-                "headers": request_context.headers,
-                "query_string": request_context.query_string,
-                "env": request_context.env,
-            })
-
-            # Process request
-            response = await call_next(request)
-
-            return response
-else:
-    ErrorTrackerMiddleware = None
 
 
 # Convenience function for easy setup
-def init_fastapi_integration(fastapi_app: FastAPI, client: Optional[ErrorTracker] = None) -> FastAPIIntegration:
+def init_fastapi_integration(fastapi_app: Any, client: Optional[ErrorTracker] = None,
+                             capture_server_errors: bool = False) -> FastAPIIntegration:
     """
     Initialize FastAPI integration
 
     Args:
         fastapi_app: FastAPI app instance
         client: ErrorTracker client instance
+        capture_server_errors: Also report 5xx responses without an exception
 
     Returns:
         FastAPIIntegration instance
     """
-    integration = FastAPIIntegration(fastapi_app)
-    if client is not None:
-        integration.init_app(fastapi_app, client=client)
-    return integration
+    return FastAPIIntegration(fastapi_app, client, capture_server_errors=capture_server_errors)

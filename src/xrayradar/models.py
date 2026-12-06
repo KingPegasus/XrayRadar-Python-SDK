@@ -7,7 +7,38 @@ from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Dict, List, Optional
 
+import os
+import sysconfig
+
 from .version import get_sdk_info
+
+
+def _stdlib_prefixes() -> List[str]:
+    prefixes = []
+    for key in ("stdlib", "platstdlib"):
+        try:
+            path = sysconfig.get_paths().get(key)
+        except Exception:  # pragma: no cover
+            path = None
+        if path:
+            prefixes.append(os.path.normcase(os.path.abspath(path)))
+    return prefixes
+
+
+_STDLIB_PREFIXES = _stdlib_prefixes()
+_NOT_IN_APP_PREFIXES = ("/usr/lib/python", "/usr/local/lib/python", "<frozen ")
+
+
+def _is_in_app(filename: str) -> bool:
+    """Best-effort check whether a frame belongs to application code."""
+    norm = filename.replace("\\", "/")
+    if "/site-packages/" in norm or "/dist-packages/" in norm:
+        return False
+    if norm.startswith(_NOT_IN_APP_PREFIXES):
+        return False
+    normcase = os.path.normcase(filename)
+    return not any(normcase.startswith(p) for p in _STDLIB_PREFIXES)
+
 
 class Level(Enum):
     """Error event severity levels"""
@@ -264,17 +295,7 @@ def _get_frame_info(frame) -> Optional[StackFrame]:
         except (IOError, OSError, UnicodeDecodeError, FileNotFoundError):
             pass  # Source file not available or unreadable
 
-        # Determine if this is in-app code
-        in_app = not any(
-            filename.startswith(path)
-            for path in [
-                "site-packages",
-                "python3.",
-                "python2.",
-                "/usr/lib/python",
-                "/usr/local/lib/python",
-            ]
-        )
+        in_app = _is_in_app(filename)
 
         return StackFrame(
             filename=filename,

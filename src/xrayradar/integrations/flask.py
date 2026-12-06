@@ -8,10 +8,11 @@ from ..client import ErrorTracker
 from ..models import Request as RequestModel
 
 try:
-    from flask import Flask, request
+    from flask import Flask, g, request
     from flask.signals import got_request_exception, request_started
 except ImportError:  # pragma: no cover
     Flask = None  # pragma: no cover
+    g = None  # pragma: no cover
     request = None  # pragma: no cover
     got_request_exception = None  # pragma: no cover
     request_started = None  # pragma: no cover
@@ -52,19 +53,25 @@ class FlaskIntegration:
         got_request_exception.connect(self._handle_exception, flask_app)
         request_started.connect(self._handle_request_started, flask_app)
 
-        # Add teardown handler
-        @flask_app.teardown_appcontext
-        def teardown(exc):
-            if exc:
-                self._handle_exception(flask_app, exc)
+        # Close the per-request scope opened in _handle_request_started.
+        flask_app.teardown_request(self._handle_request_teardown)
+
+    def _handle_request_teardown(self, exc=None):
+        """Pop the per-request scope"""
+        if g is None or self.client is None:
+            return
+        token = g.pop("_xrayradar_scope_token", None)
+        if token is not None:
+            self.client.pop_scope(token)
 
     def _handle_request_started(self, sender, **extra):
         """Handle request started signal"""
         if not self.client or not request:
             return
 
-        # Clear breadcrumbs for new request
-        self.client.clear_breadcrumbs()
+        # Isolate this request's context and breadcrumbs from other requests.
+        if g is not None:
+            g._xrayradar_scope_token = self.client.push_scope()
 
         # Add request breadcrumb
         self.client.add_breadcrumb(

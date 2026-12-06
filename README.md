@@ -116,6 +116,42 @@ export XRAYRADAR_SEND_DEFAULT_PII="false"  # Privacy-first by default
 
 ```
 
+> `ErrorTracker()` itself reads `XRAYRADAR_ENVIRONMENT`, `XRAYRADAR_RELEASE`,
+> `XRAYRADAR_SERVER_NAME`, `XRAYRADAR_SEND_DEFAULT_PII` and `XRAYRADAR_AUTH_TOKEN`.
+> The DSN and sample rate must be passed explicitly (for example
+> `ErrorTracker(dsn=os.getenv("XRAYRADAR_DSN"))`), or loaded with `xrayradar.config.load_config()`.
+
+### How events are sent
+
+With a DSN, events are sent by a background thread, so `capture_exception()` and
+`capture_message()` never wait for the network, including inside `async def` code.
+
+- Events wait in a bounded queue (`queue_size`, default 100). When it is full, new
+  events are dropped and counted in `tracker._transport.dropped_events`.
+- Each HTTP request times out after `timeout` seconds (default 5).
+- `tracker.flush(timeout=None)` waits until the queue is empty. It returns `False`
+  if the timeout runs out first. `tracker.close()` flushes for up to 2 seconds and
+  also runs automatically at interpreter exit.
+- In short-lived scripts and serverless handlers, call `tracker.flush(timeout=2)`
+  before the process exits.
+
+### Uncaught exceptions
+
+When a DSN is set and `auto_enabling_integrations=True` (the default), the SDK
+replaces `sys.excepthook`, so uncaught exceptions in the main thread are reported
+before the default hook prints them. Pass `auto_enabling_integrations=False` to
+keep your own `sys.excepthook`.
+
+### Disabling the SDK
+
+With no DSN (`dsn=None` or `dsn=""`), no `debug` flag and no custom `transport`,
+the tracker is disabled: every capture call is a no-op and nothing is sent. A
+common pattern:
+
+```python
+tracker = ErrorTracker(dsn=os.getenv("XRAYRADAR_DSN", ""))  # unset → disabled
+```
+
 ### Authentication
 
 XrayRadar requires authentication to ensure secure error reporting. The SDK automatically sends your authentication token in the request header:
@@ -149,7 +185,12 @@ By default, `xrayradar` is privacy-first:
 
 - Default PII (such as IP address) is not sent.
 - Query strings are stripped.
-- Sensitive headers (Authorization/Cookie/Set-Cookie) are filtered.
+- Sensitive headers (Authorization, Cookie, Set-Cookie, X-Api-Key) are filtered.
+- Request bodies (`request.data`) are never sent.
+- Values that databases echo into error messages are replaced with `[Filtered]`
+  in the event message and exception value. This covers PostgreSQL
+  `Key (email)=(...)` and `Failing row contains (...)`, and SQLAlchemy
+  `[parameters: ...]`.
 
 If you want the SDK to include default PII, opt in:
 
@@ -158,6 +199,40 @@ tracker = ErrorTracker(
     dsn="https://xrayradar.com/your_project_id",
     send_default_pii=True
 )
+```
+
+Other messages can carry personal data too. Use `before_send` to scrub them:
+
+```python
+import re
+from xrayradar import ErrorTracker
+from xrayradar.scrubbing import scrub_text
+
+EMAIL = re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+")
+
+def scrub(event):
+    event.message = EMAIL.sub("[email]", event.message)
+    if event.exception:
+        event.exception.value = EMAIL.sub("[email]", scrub_text(event.exception.value))
+    return event
+
+tracker = ErrorTracker(dsn="https://xrayradar.com/your_project_id", before_send=scrub)
+```
+
+### Per-request isolation
+
+The Flask, Django and FastAPI integrations open a separate *scope* for each request.
+Request data, `set_user()`, `set_tag()`, `set_extra()` and breadcrumbs inside a request
+apply only to that request, even with concurrent threads or asyncio tasks. Outside any
+scope, these calls set process-wide values that are added to every event.
+
+You can open a scope yourself, for background jobs for example:
+
+```python
+with tracker.new_scope():
+    tracker.set_user(id=job.user_id)
+    tracker.add_breadcrumb("job started", category="job")
+    run(job)  # errors captured here carry only this job's context
 ```
 
 ## Framework Integrations
@@ -189,7 +264,7 @@ def error():
 
 ### Django
 
-Add the middleware to your Django settings:
+Add the middleware to your Django settings. The middleware gives each request its own scope:
 
 ```python
 # settings.py
@@ -251,8 +326,9 @@ app = FastAPI()
 # Initialize error tracker with your XrayRadar DSN
 tracker = ErrorTracker(dsn="https://xrayradar.com/your_project_id")
 
-# Setup FastAPI integration
-fastapi_integration = FastAPIIntegration(app, tracker)
+# Setup FastAPI integration (adds a pure ASGI middleware)
+FastAPIIntegration(app, tracker)
+# or: integration = FastAPIIntegration(); integration.init_app(app, client=tracker)
 
 @app.get("/")
 async def root():
@@ -263,6 +339,20 @@ async def error():
     # This will be automatically captured
     raise ValueError("Something went wrong!")
 ```
+
+The integration only reports **unhandled** exceptions, then re-raises them unchanged.
+It registers no exception handlers, so your own handlers and FastAPI's default
+responses keep working: `HTTPException(404)` is still a 404 and validation errors
+are still 422. To also report 5xx responses that were returned without an exception
+(for example `HTTPException(503)`), opt in:
+
+```python
+FastAPIIntegration(app, tracker, capture_server_errors=True)
+```
+
+4xx responses are never reported. The middleware also works on plain Starlette
+apps: `app.add_middleware(XrayRadarMiddleware, client=tracker)` (import it from
+`xrayradar.integrations.fastapi`).
 
 ### Python Logging
 
@@ -339,18 +429,18 @@ Breadcrumbs capture a trail of events leading up to an error, providing crucial 
 When using the framework integrations (Django, FastAPI, Flask), HTTP request breadcrumbs are **automatically captured**:
 
 - Each incoming HTTP request is recorded as a breadcrumb
-- Breadcrumbs are automatically cleared at the start of each request
+- Each request starts with an empty breadcrumb list in its own scope, so concurrent requests don't mix
 - Request details include: method, URL, path, and query string
 
 ```python
 # Django - automatic after adding middleware
 MIDDLEWARE = ['xrayradar.integrations.django.ErrorTrackerMiddleware', ...]
 
-# FastAPI - automatic after init_app
-FastAPIIntegration.init_app(app, tracker)
+# FastAPI
+FastAPIIntegration(app, tracker)
 
-# Flask - automatic after init_app
-FlaskIntegration.init_app(app, tracker)
+# Flask
+FlaskIntegration(app, tracker)
 ```
 
 #### Automatic Console Breadcrumbs (Logging)
@@ -512,21 +602,33 @@ Main client class for error tracking.
 - `server_name` (str, optional): Server name
 - `sample_rate` (float, default=1.0): Sampling rate (0.0 to 1.0)
 - `max_breadcrumbs` (int, default=100): Maximum number of breadcrumbs
-- `before_send` (callable, optional): Callback to modify events before sending
-- `transport` (Transport, optional): Custom transport implementation
+- `before_send` (callable, optional): Callback to modify or drop (return `None`) events before sending. Each event has its own copy of the context, so changes don't affect later events
+- `transport` (Transport, optional): Custom transport implementation, used as-is (it is not wrapped in the background queue)
+- `auto_enabling_integrations` (bool, default=True): With a DSN, install a `sys.excepthook` that reports uncaught exceptions
+- `send_default_pii` (bool, default=False): Send IP addresses, query strings, auth headers, request bodies and unscrubbed database error text. Also read from `XRAYRADAR_SEND_DEFAULT_PII`
+- `queue_size` (int, default=100): Max events buffered for the background sender
+
+Passed through to `HttpTransport` (DSN only):
+
+- `auth_token` (str, optional): Sent as `X-Xrayradar-Token`; falls back to `XRAYRADAR_AUTH_TOKEN`
+- `timeout` (float, default=5.0): HTTP timeout per event, in seconds
+- `verify_ssl` (bool, default=True): Verify TLS certificates
+- `max_payload_size` (int, default=102400): Payloads above this size (bytes) are truncated
 
 #### Methods
 
-- `capture_exception(exception=None, level=Level.ERROR, message=None, **extra_context)`: Capture an exception
-- `capture_message(message, level=Level.ERROR, **extra_context)`: Capture a message
+- `capture_exception(exception=None, level=Level.ERROR, message=None, **extra_context)`: Capture an exception. `level` can be a `Level` or a string such as `"warning"`. A `tags={...}` keyword is merged into the event's tags; any other keyword goes into `extra` for this event only
+- `capture_message(message, level=Level.ERROR, **extra_context)`: Capture a message (same `level` and keyword rules)
 - `add_breadcrumb(message, category=None, level=None, data=None, timestamp=None, type=None)`: Add a breadcrumb
 - `set_user(**user_data)`: Set user context
 - `set_tag(key, value)`: Set a tag
 - `set_extra(key, value)`: Set extra context data
 - `set_context(context_type, context_data)`: Set context data
-- `clear_breadcrumbs()`: Clear all breadcrumbs
-- `flush(timeout=None)`: Flush any pending events
-- `close()`: Close the client and cleanup resources
+- `clear_breadcrumbs()`: Clear the breadcrumbs of the current scope (or the global ones)
+- `new_scope()`: Context manager that isolates user/request/tags/extra/breadcrumbs for a block of work
+- `push_scope()` / `pop_scope(token)`: Lower-level version of `new_scope()` for frameworks with separate start/end hooks
+- `flush(timeout=None)`: Wait for queued events to be sent; returns `False` on timeout
+- `close(timeout=2.0)`: Flush (bounded by `timeout`) and release resources
 
 ### Global Functions
 
@@ -573,7 +675,8 @@ Contains context information:
 
 The SDK supports multiple transport implementations:
 
-- `HttpTransport`: Sends events via HTTP to a server
+- `HttpTransport`: Sends events via HTTP to a server (synchronously)
+- `BackgroundTransport`: Wraps another transport and sends from a worker thread with a bounded queue. This is the default when a DSN is set
 - `DebugTransport`: Prints events to console (for development)
 - `NullTransport`: Discards all events (for testing)
 

@@ -71,9 +71,13 @@ def test_flask_integration_init_app_and_request_started_and_teardown(monkeypatch
         def __init__(self):
             self._teardown_fns = []
 
-        def teardown_appcontext(self, fn):
+        def teardown_request(self, fn):
             self._teardown_fns.append(fn)
             return fn
+
+    class FakeG(dict):
+        def __setattr__(self, key, value):
+            self[key] = value
 
     class DummyFlaskRequest:
         method = "GET"
@@ -86,7 +90,9 @@ def test_flask_integration_init_app_and_request_started_and_teardown(monkeypatch
         environ = {"SERVER_PORT": "8000"}
         host = "testserver"
 
-    flask_pkg = SimpleNamespace(Flask=FakeFlaskApp, request=DummyFlaskRequest)
+    fake_g = FakeG()
+    flask_pkg = SimpleNamespace(
+        Flask=FakeFlaskApp, request=DummyFlaskRequest, g=fake_g)
     flask_signals_pkg = SimpleNamespace(
         got_request_exception=got_sig,
         request_started=started_sig,
@@ -101,8 +107,12 @@ def test_flask_integration_init_app_and_request_started_and_teardown(monkeypatch
     captured = {"calls": []}
 
     class FakeClient:
-        def clear_breadcrumbs(self):
-            captured["calls"].append("clear_breadcrumbs")
+        def push_scope(self):
+            captured["calls"].append("push_scope")
+            return "token"
+
+        def pop_scope(self, token):
+            captured["calls"].append(("pop_scope", token))
 
         def add_breadcrumb(self, **kwargs):
             captured["calls"].append(("add_breadcrumb", kwargs))
@@ -124,7 +134,8 @@ def test_flask_integration_init_app_and_request_started_and_teardown(monkeypatch
 
     # Exercise request_started handler.
     integration._handle_request_started(app)
-    assert "clear_breadcrumbs" in captured["calls"]
+    assert "push_scope" in captured["calls"]
+    assert fake_g["_xrayradar_scope_token"] == "token"
     assert any(c[0] == "add_breadcrumb" for c in captured["calls"]
                if isinstance(c, tuple))
     ctx_calls = [c for c in captured["calls"]
@@ -134,8 +145,14 @@ def test_flask_integration_init_app_and_request_started_and_teardown(monkeypatch
     assert ctx_type == "request"
     assert "Authorization" not in ctx_data["headers"]
 
-    # Exercise teardown handler (lines 56-59) calling _handle_exception.
+    # Teardown pops the request scope (and doesn't report the error twice:
+    # got_request_exception already does).
     app._teardown_fns[0](RuntimeError("boom"))
+    assert ("pop_scope", "token") in captured["calls"]
+    assert "_xrayradar_scope_token" not in fake_g
+    assert not any(c[0] == "capture_exception" for c in captured["calls"]
+                   if isinstance(c, tuple))
+    integration._handle_exception(app, RuntimeError("boom"))
     assert any(c[0] == "capture_exception" for c in captured["calls"]
                if isinstance(c, tuple))
 
@@ -149,7 +166,7 @@ def test_init_flask_integration_returns_instance(monkeypatch):
     import xrayradar.integrations.flask as flask_mod
 
     class FakeFlaskApp:
-        def teardown_appcontext(self, fn):
+        def teardown_request(self, fn):
             return fn
 
     # Avoid real signal wiring.

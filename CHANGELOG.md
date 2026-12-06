@@ -5,6 +5,31 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- **Sending no longer blocks the caller.** With a DSN, events now go through a new `BackgroundTransport`: a daemon worker thread with a bounded queue (`queue_size`, default 100). When the queue is full, events are dropped and counted (`dropped_events`). `flush(timeout)` waits for the queue to drain and returns `False` on timeout. `close(timeout=2.0)` flushes before shutting down. The worker restarts after `fork()`, and sending falls back to inline if no thread can be started at interpreter shutdown.
+- **FastAPI integration no longer turns 4xx responses into 500s.** It no longer registers exception handlers, so app-defined handlers stay in place. It now adds a pure ASGI middleware (`XrayRadarMiddleware`; `ErrorTrackerMiddleware` remains as an alias) that captures unhandled exceptions and re-raises them. Reporting 5xx responses that had no exception is opt-in via `capture_server_errors=True`.
+- `capture_message` / `capture_exception` / `add_breadcrumb` accept string levels (`"warning"`); events were previously lost with `AttributeError`.
+- **No more context leaking between events or requests.** Each event gets its own copy of the context, so `capture_*(**extra)` and `before_send` changes no longer stick to the global context. Request data, user, tags, extra and breadcrumbs are kept in a per-request scope stored in a `contextvars.ContextVar`. The Flask, Django and FastAPI integrations open one scope per request, which isolates threads and asyncio tasks.
+- Fingerprints use the innermost *in-app* frame. In-app detection now recognises absolute `site-packages`/`dist-packages` paths and the standard library (it previously matched only relative prefixes).
+- The Django middleware no longer calls a blocking `flush(timeout=1.0)` on every captured exception.
+- Flask: an unhandled exception is reported once (by `got_request_exception`), not again on app-context teardown.
+
+### Added
+- `ErrorTracker.new_scope()`, `push_scope()`, `pop_scope()`, `get_scope()`.
+- `xrayradar.scrubbing.scrub_text`. Without `send_default_pii`, database values in the event message and exception value are replaced with `[Filtered]`: PostgreSQL `Key (...)=(...)` and `Failing row contains (...)`, and SQLAlchemy `[parameters: ...]`.
+- `capture_*(tags={...})` merges into the event's tags (previously stored under `extra["tags"]`).
+- `FastAPIIntegration(app, client)` accepts the client as the second argument, as the README shows.
+
+### Changed
+- Default HTTP timeout lowered from 10 s to 5 s (`HttpTransport` and `Config` / `XRAYRADAR_TIMEOUT`).
+- Request bodies (`request.data`) are dropped unless `send_default_pii=True`.
+- Sampling uses `random.random()` instead of creating a `SystemRandom` per event.
+- README: documented all `ErrorTracker` parameters, including transport kwargs, `send_default_pii` and `queue_size`. Also documented background sending and flushing, the `sys.excepthook` replacement, how to disable the SDK, per-request scopes, the new FastAPI behaviour, and a `before_send` scrubbing example.
+- `fastapi` added to the `dev` extra so CI runs the real-FastAPI integration test.
+- Upgraded all locked dependencies in `uv.lock`.
+
 ## [0.5.1] - 2026-11-14
 
 ### Added

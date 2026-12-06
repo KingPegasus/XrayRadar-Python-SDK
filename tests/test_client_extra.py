@@ -275,9 +275,13 @@ def test_init_uses_http_transport_when_dsn_provided(monkeypatch):
             pass
 
     monkeypatch.setattr(client_mod, "HttpTransport", FakeHttpTransport)
-    t = ErrorTracker(dsn="http://example.com/1")
-    assert isinstance(t._transport, FakeHttpTransport)
+    t = ErrorTracker(dsn="http://example.com/1", timeout=3.0)
+    # HTTP sending is wrapped in a background queue so callers never block.
+    assert isinstance(t._transport, client_mod.BackgroundTransport)
+    assert isinstance(t._transport.transport, FakeHttpTransport)
     assert created["dsn"] == "http://example.com/1"
+    assert created["kwargs"] == {"timeout": 3.0}
+    t.close()
 
 
 def test_capture_exception_updates_extra_context(monkeypatch):

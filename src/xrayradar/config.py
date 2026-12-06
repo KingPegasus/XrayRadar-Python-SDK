@@ -50,7 +50,7 @@ class Config:
         if 'timeout' in kwargs:
             self.timeout = float(kwargs.get('timeout'))
         else:
-            self.timeout = float(os.getenv('XRAYRADAR_TIMEOUT', 10.0))
+            self.timeout = float(os.getenv('XRAYRADAR_TIMEOUT', 5.0))
 
         if 'verify_ssl' in kwargs:
             self.verify_ssl = bool(kwargs.get('verify_ssl'))

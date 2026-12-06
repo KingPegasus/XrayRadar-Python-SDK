@@ -39,8 +39,8 @@ class DjangoIntegration:
         if not self.client:
             return
 
-        # Clear breadcrumbs for new request
-        self.client.clear_breadcrumbs()
+        # Per-request isolation is handled by ErrorTrackerMiddleware's scope;
+        # never clear or mutate shared state here.
 
         # Try to get request from kwargs
         request = kwargs.get('request')
@@ -156,8 +156,17 @@ class ErrorTrackerMiddleware:
         self.integration = DjangoIntegration(self.client)
 
     def __call__(self, request):
-        response = self.get_response(request)
-        return response
+        # Each request gets its own scope (user, request data, breadcrumbs).
+        new_scope = getattr(self.client, "new_scope", None)
+        if new_scope is None:
+            return self.get_response(request)
+        with new_scope():
+            method = getattr(request, "method", None)
+            path = getattr(request, "path", None)
+            if method and path:
+                self.client.add_breadcrumb(
+                    message=f"{method} {path}", category="http", type="http")
+            return self.get_response(request)
 
     def process_exception(self, request, exception):
         """Process exception through error tracker"""
@@ -182,7 +191,6 @@ class ErrorTrackerMiddleware:
                 request=request_data,
                 tags={"framework": "django"},
             )
-            self.client.flush(timeout=1.0)
         return None
 
 

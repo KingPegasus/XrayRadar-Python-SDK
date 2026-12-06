@@ -49,6 +49,7 @@ dev = [
     "mypy>=0.910",
     "bandit>=1.7.0",
     "pip-audit>=2.7.0",
+    "fastapi>=0.68.0",
 ]
 
 [tool.setuptools.packages.find]
