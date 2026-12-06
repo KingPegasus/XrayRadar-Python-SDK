@@ -341,3 +341,29 @@ def test_request_breadcrumb_keeps_query_string_with_pii():
     crumb = transport.events[0]["breadcrumbs"][0]
     assert crumb["data"]["url"] == "http://testserver/p?a=1"
     assert crumb["data"]["query_string"] == "a=1"
+
+
+def test_middleware_drops_ip_and_credential_headers_without_pii():
+    tracker, transport = make_tracker()
+    mw = XrayRadarMiddleware(make_app(exc=RuntimeError("boom")), client=tracker)
+    headers = [(b"host", b"testserver"), (b"x-forwarded-for", b"203.0.113.7"),
+               (b"proxy-authorization", b"Basic abc"), (b"user-agent", b"pytest")]
+
+    with pytest.raises(RuntimeError):
+        asyncio.run(call_asgi(mw, http_scope("/", headers=headers)))
+
+    sent = transport.events[0]["contexts"]["request"]["headers"]
+    assert sent == {"host": "testserver", "user-agent": "pytest"}
+
+
+def test_middleware_keeps_ip_header_but_not_credentials_with_pii():
+    tracker, transport = make_tracker(send_default_pii=True)
+    mw = XrayRadarMiddleware(make_app(exc=RuntimeError("boom")), client=tracker)
+    headers = [(b"host", b"testserver"), (b"x-forwarded-for", b"203.0.113.7"),
+               (b"proxy-authorization", b"Basic abc")]
+
+    with pytest.raises(RuntimeError):
+        asyncio.run(call_asgi(mw, http_scope("/", headers=headers)))
+
+    sent = transport.events[0]["contexts"]["request"]["headers"]
+    assert sent == {"host": "testserver", "x-forwarded-for": "203.0.113.7"}

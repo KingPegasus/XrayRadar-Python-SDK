@@ -6,6 +6,7 @@ from typing import Optional
 
 from ..client import ErrorTracker
 from ..models import Request as RequestModel
+from ..scrubbing import filter_headers
 
 try:
     from flask import Flask, g, request
@@ -90,11 +91,7 @@ class FlaskIntegration:
         # Set request context
         headers = dict(request.headers)
         # Filter sensitive headers
-        sensitive_headers = {'authorization', 'cookie', 'set-cookie'}
-        filtered_headers = {
-            k: v for k, v in headers.items()
-            if k.lower() not in sensitive_headers
-        }
+        filtered_headers = filter_headers(headers)
 
         request_context = RequestModel(
             url=request.url,
@@ -126,11 +123,7 @@ class FlaskIntegration:
         request_data = {}
         if request:
             headers = dict(request.headers)
-            sensitive_headers = {'authorization', 'cookie', 'set-cookie'}
-            filtered_headers = {
-                k: v for k, v in headers.items()
-                if k.lower() not in sensitive_headers
-            }
+            filtered_headers = filter_headers(headers)
 
             request_data = {
                 "url": request.url,

@@ -372,3 +372,49 @@ def test_breadcrumb_query_strings_kept_with_pii():
     t.capture_message("x")
     assert transport.events[0]["breadcrumbs"][0]["data"] == {
         "url": "http://x/?a=1", "query_string": "a=1"}
+
+
+# -- header filtering ------------------------------------------------------------
+
+PROXY_HEADERS = {
+    "X-Forwarded-For": "203.0.113.7, 10.0.0.1",
+    "X-Real-IP": "203.0.113.7",
+    "Forwarded": "for=203.0.113.7",
+    "CF-Connecting-IP": "203.0.113.7",
+    "True-Client-IP": "203.0.113.7",
+    "Proxy-Authorization": "Basic abc",
+    "X-Auth-Token": "tok",
+    "X-CSRFToken": "csrf",
+    "User-Agent": "pytest",
+}
+
+
+def test_filter_headers_credentials_always_ip_optional():
+    from xrayradar.scrubbing import filter_headers
+
+    kept = filter_headers(PROXY_HEADERS)
+    assert "Proxy-Authorization" not in kept
+    assert "X-Auth-Token" not in kept
+    assert "X-CSRFToken" not in kept
+    assert kept["X-Forwarded-For"] == "203.0.113.7, 10.0.0.1"
+
+    assert filter_headers(PROXY_HEADERS, drop_ip=True) == {"User-Agent": "pytest"}
+
+
+def test_ip_headers_dropped_without_pii(tracker):
+    with tracker.new_scope():
+        tracker.set_context("request", {"url": "http://x/", "headers": dict(PROXY_HEADERS)})
+        tracker.capture_message("x", request={"url": "http://x/", "headers": dict(PROXY_HEADERS)})
+    ctx = tracker.recorded[-1]["contexts"]
+    assert ctx["request"]["headers"] == {"User-Agent": "pytest"}
+    assert ctx["extra"]["request"]["headers"] == {"User-Agent": "pytest"}
+    assert "203.0.113.7" not in str(tracker.recorded[-1])
+
+
+def test_ip_headers_kept_with_pii():
+    transport = RecordingTransport()
+    t = ErrorTracker(transport=transport, send_default_pii=True)
+    with t.new_scope():
+        t.set_context("request", {"url": "http://x/", "headers": {"X-Forwarded-For": "203.0.113.7"}})
+        t.capture_message("x")
+    assert transport.events[0]["contexts"]["request"]["headers"] == {"X-Forwarded-For": "203.0.113.7"}

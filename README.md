@@ -183,9 +183,11 @@ tracker = ErrorTracker(
 
 By default, `xrayradar` is privacy-first:
 
-- Default PII (such as IP address) is not sent.
+- Default PII (such as IP address) is not sent, including client IPs in proxy headers
+  (`X-Forwarded-For`, `X-Real-IP`, `Forwarded`, `CF-Connecting-IP`, `True-Client-IP`, ...).
 - Query strings are stripped, from the request context and from breadcrumb URLs.
-- Sensitive headers (Authorization, Cookie, Set-Cookie, X-Api-Key) are filtered.
+- Credential headers (Authorization, Proxy-Authorization, Cookie, Set-Cookie, X-Api-Key,
+  X-Auth-Token, CSRF tokens) are always filtered, even with `send_default_pii=True`.
 - Request bodies (`request.data`) are never sent.
 - Values that databases echo into error messages are replaced with `[Filtered]`
   in the event message and exception value. This covers PostgreSQL

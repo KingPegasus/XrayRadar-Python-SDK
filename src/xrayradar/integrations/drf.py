@@ -12,6 +12,7 @@ from __future__ import annotations
 from typing import Any, Callable, Dict, Optional
 
 from ..client import ErrorTracker, get_client
+from ..scrubbing import filter_headers
 
 
 try:
@@ -53,7 +54,7 @@ def make_drf_exception_handler(
         request = context.get("request") if isinstance(context, dict) else None
         request_data: Dict[str, Any] = {}
         if request is not None and hasattr(request, "build_absolute_uri"):
-            headers = dict(getattr(request, "headers", {}) or {})
+            headers = filter_headers(dict(getattr(request, "headers", {}) or {}))
             request_data = {
                 "url": request.build_absolute_uri(),
                 "method": getattr(request, "method", None),

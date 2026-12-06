@@ -14,6 +14,7 @@ from typing import Any, Awaitable, Callable, Dict, MutableMapping, Optional
 
 from ..client import ErrorTracker
 from ..models import Level
+from ..scrubbing import filter_headers
 
 try:
     from fastapi import FastAPI
@@ -25,15 +26,6 @@ Message = MutableMapping[str, Any]
 Receive = Callable[[], Awaitable[Message]]
 Send = Callable[[Message], Awaitable[None]]
 ASGIApp = Callable[[Scope, Receive, Send], Awaitable[None]]
-
-_SENSITIVE_HEADERS = {
-    "authorization",
-    "cookie",
-    "set-cookie",
-    "x-api-key",
-    "x-forwarded-authorization",
-}
-
 
 def _request_info(scope: Scope) -> Dict[str, Any]:
     """Build request context data from an ASGI scope."""
@@ -67,7 +59,7 @@ def _request_info(scope: Scope) -> Dict[str, Any]:
         "url": url,
         "path": path,
         "method": scope.get("method") or ("WEBSOCKET" if scope.get("type") == "websocket" else "GET"),
-        "headers": {k: v for k, v in headers.items() if k.lower() not in _SENSITIVE_HEADERS},
+        "headers": filter_headers(headers),
         "query_string": query_string,
         "env": {
             "REMOTE_ADDR": client[0] if client else "unknown",

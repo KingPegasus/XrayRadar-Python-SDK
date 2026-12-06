@@ -12,7 +12,7 @@ over the event message and exception values before sending.
 """
 
 import re
-from typing import List, Pattern, Tuple
+from typing import Any, Dict, List, Mapping, Pattern, Tuple
 
 FILTERED = "[Filtered]"
 
@@ -37,3 +37,43 @@ def scrub_text(text: str) -> str:
     for pattern, replacement in _PATTERNS:
         text = pattern.sub(replacement, text)
     return text
+
+
+# Headers that carry credentials. Integrations never record these.
+CREDENTIAL_HEADERS = frozenset({
+    "authorization",
+    "proxy-authorization",
+    "cookie",
+    "set-cookie",
+    "x-api-key",
+    "x-auth-token",
+    "x-forwarded-authorization",
+    "x-csrftoken",
+    "x-csrf-token",
+    "x-xsrf-token",
+    "x-xrayradar-token",
+})
+
+# Headers that carry the end user's IP address (set by proxies, CDNs and load
+# balancers). Dropped unless send_default_pii is enabled.
+IP_HEADERS = frozenset({
+    "x-forwarded-for",
+    "x-original-forwarded-for",
+    "x-real-ip",
+    "forwarded",
+    "true-client-ip",
+    "cf-connecting-ip",
+    "x-client-ip",
+    "x-cluster-client-ip",
+    "fastly-client-ip",
+})
+
+
+def filter_headers(headers: Mapping[str, Any], drop_ip: bool = False) -> Dict[str, Any]:
+    """Return a copy of ``headers`` without credential headers (and IP headers
+    when ``drop_ip`` is True). Matching is case-insensitive."""
+    blocked = CREDENTIAL_HEADERS | IP_HEADERS if drop_ip else CREDENTIAL_HEADERS
+    return {
+        k: v for k, v in headers.items()
+        if not (isinstance(k, str) and k.lower() in blocked)
+    }

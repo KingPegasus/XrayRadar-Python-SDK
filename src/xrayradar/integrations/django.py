@@ -6,6 +6,7 @@ from typing import Optional
 
 from ..client import ErrorTracker, get_client
 from ..models import Request as RequestModel
+from ..scrubbing import filter_headers
 
 try:
     from django.core.signals import got_request_exception, request_started
@@ -64,11 +65,7 @@ class DjangoIntegration:
         # Set request context
         headers = dict(request.headers) if hasattr(request, 'headers') else {}
         # Filter sensitive headers
-        sensitive_headers = {'authorization', 'cookie', 'set-cookie'}
-        filtered_headers = {
-            k: v for k, v in headers.items()
-            if k.lower() not in sensitive_headers
-        }
+        filtered_headers = filter_headers(headers)
 
         request_context = RequestModel(
             url=request.build_absolute_uri(),
@@ -118,11 +115,7 @@ class DjangoIntegration:
         if request:
             headers = dict(request.headers) if hasattr(
                 request, 'headers') else {}
-            sensitive_headers = {'authorization', 'cookie', 'set-cookie'}
-            filtered_headers = {
-                k: v for k, v in headers.items()
-                if k.lower() not in sensitive_headers
-            }
+            filtered_headers = filter_headers(headers)
             request_data = {
                 "url": request.build_absolute_uri(),
                 "method": request.method,
@@ -175,11 +168,7 @@ class ErrorTrackerMiddleware:
         if self.client:
             headers = dict(request.headers) if hasattr(
                 request, 'headers') else {}
-            sensitive_headers = {'authorization', 'cookie', 'set-cookie'}
-            filtered_headers = {
-                k: v for k, v in headers.items()
-                if k.lower() not in sensitive_headers
-            }
+            filtered_headers = filter_headers(headers)
             request_data = {
                 "url": request.build_absolute_uri(),
                 "method": request.method,

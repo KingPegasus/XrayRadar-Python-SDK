@@ -17,7 +17,7 @@ import uuid
 import weakref
 
 from .models import Breadcrumb, Context, Event, Level, Request, User
-from .scrubbing import scrub_text
+from .scrubbing import filter_headers, scrub_text
 from .transport import (
     DEFAULT_QUEUE_SIZE,
     BackgroundTransport,
@@ -644,19 +644,8 @@ class ErrorTracker:
         return crumb
 
     def _filter_headers(self, headers: Dict[str, Any]) -> Dict[str, Any]:
-        sensitive = {
-            "authorization",
-            "cookie",
-            "set-cookie",
-            "x-api-key",
-            "x-forwarded-authorization",
-        }
-        filtered: Dict[str, Any] = {}
-        for k, v in headers.items():
-            if isinstance(k, str) and k.lower() in sensitive:
-                continue
-            filtered[k] = v
-        return filtered
+        """Drop credential and client-IP headers (used when send_default_pii is off)."""
+        return filter_headers(headers, drop_ip=True)
 
     def _should_sample(self) -> bool:
         """Check if the event should be sampled"""
